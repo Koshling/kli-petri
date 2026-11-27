@@ -1,0 +1,125 @@
+package app
+
+import (
+	"context"
+	"io"
+	"time"
+
+	"github.com/Koshling/kli-petri/internal/render"
+	"github.com/Koshling/kli-petri/internal/ui/pretrain"
+)
+
+type Size struct{ W, H int }
+type Event struct {
+	Data      bool
+	Err       error
+	Technical *pretrain.TechnicalSample
+	Scope     *pretrain.ScopeSample
+	TextWall  *pretrain.TextWallSample
+	Petri     *pretrain.PetriSample
+	Overview  *pretrain.OverviewPassport
+}
+
+type Input struct {
+	Keys   <-chan rune
+	Events <-chan Event
+	Size   func() (Size, error)
+	Out    io.Writer
+}
+
+func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
+	var frame render.Frame
+	var drawer render.Renderer
+	var last Size
+	resize := time.NewTicker(250 * time.Millisecond)
+	defer resize.Stop()
+	var anim *time.Ticker
+	var animC <-chan time.Time
+	defer func() {
+		if anim != nil {
+			anim.Stop()
+		}
+	}()
+	dirty := true
+	for {
+		active := ui.Animating()
+		if active && anim == nil {
+			anim = time.NewTicker(time.Second / 30)
+			animC = anim.C
+		}
+		if !active && anim != nil {
+			anim.Stop()
+			anim = nil
+			animC = nil
+		}
+		if dirty {
+			sz, err := in.Size()
+			if err != nil {
+				return err
+			}
+			if sz != last || frame.Cells == nil {
+				frame.Resize(sz.W, sz.H)
+				last = sz
+			} else {
+				clear(frame.Cells)
+			}
+			ui.Draw(&frame)
+			if err := drawer.Draw(in.Out, &frame); err != nil {
+				return err
+			}
+			dirty = false
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case key, ok := <-in.Keys:
+			if !ok {
+				in.Keys = nil
+				continue
+			}
+			if key == 'q' || key == 'Q' || key == 3 {
+				return nil
+			}
+			dirty = ui.Key(key)
+		case e, ok := <-in.Events:
+			if !ok {
+				in.Events = nil
+				continue
+			}
+			if e.Err != nil {
+				return e.Err
+			}
+			if e.Technical != nil {
+				ui.Observe(*e.Technical)
+				dirty = ui.Tab == 2 || ui.Tab == 4
+			}
+			if e.Scope != nil {
+				ui.ObserveScope(*e.Scope)
+				dirty = ui.Tab == 1 || ui.Tab == 4
+			}
+			if e.TextWall != nil {
+				dirty = ui.ObserveTextWall(*e.TextWall) && (ui.Tab == 3 || ui.Tab == 4)
+			}
+			if e.Petri != nil {
+				ui.ObservePetri(*e.Petri)
+				dirty = ui.Tab == 0 || ui.Tab == 4
+			}
+			if e.Overview != nil {
+				ui.ObserveOverview(*e.Overview)
+				dirty = ui.Tab == 4
+			}
+			if e.Data {
+				dirty = dirty || (e.Technical == nil && e.Scope == nil && e.TextWall == nil && e.Petri == nil && e.Overview == nil)
+			}
+		case <-animC:
+			ui.Tick(time.Second / 30)
+			dirty = true
+		case <-resize.C:
+			sz, err := in.Size()
+			if err != nil {
+				return err
+			}
+			dirty = sz != last
+		}
+	}
+}
