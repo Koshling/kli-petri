@@ -149,8 +149,8 @@ func decodeRecord(b []byte) (Event, error) {
 	if envelope.Type != "technical" {
 		return e, nil
 	}
-	if len(envelope.Technical) == 0 {
-		return Event{}, fmt.Errorf("technical record lacks technical object")
+	if payload := bytes.TrimSpace(envelope.Technical); len(payload) == 0 || payload[0] != '{' {
+		return Event{}, fmt.Errorf("technical record requires a technical object")
 	}
 	var sample pretrain.TechnicalSample
 	if err := json.Unmarshal(envelope.Technical, &sample); err != nil {

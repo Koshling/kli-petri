@@ -72,11 +72,11 @@ func TestPetriFocusTransition(t *testing.T) {
 	}
 	u.Tick(200 * time.Millisecond)
 	u.ObservePetri(petriTestSample(7, "norm", 210))
-	u.Tick(petriTransition - 200*time.Millisecond)
+	u.Tick(DefaultPetriTransitionDuration - 200*time.Millisecond)
 	if !u.Animating() || *u.petri.current.Step != 200 || *u.petri.target.Step != 210 {
 		t.Fatal("input during a transition should keep the current route and retain the next focus")
 	}
-	u.Tick(petriTransition)
+	u.Tick(DefaultPetriTransitionDuration)
 	if u.Animating() || *u.petri.current.Step != 210 {
 		t.Fatal("next focus should lock and release the timer")
 	}
@@ -119,11 +119,11 @@ func TestPetriTransitionReplacesWorkArea(t *testing.T) {
 			t.Fatalf("transition did not replace just the work area at %v", size)
 		}
 	}
-	u.Tick(petriTransition)
-	if !u.Key('F') || u.petri.duration != petriTransition || u.petri.from.layer != 1 {
+	u.Tick(DefaultPetriTransitionDuration)
+	if !u.Key('F') || u.petri.duration != DefaultPetriTransitionDuration || u.petri.from.layer != 1 {
 		t.Fatal("manual replay did not restore the last camera route")
 	}
-	u.Tick(petriTransition)
+	u.Tick(DefaultPetriTransitionDuration)
 	u.ObservePetri(petriTestSample(9, "mlp", 210))
 	f.Resize(80, 24)
 	u.Draw(&f)
@@ -136,15 +136,90 @@ func TestPetriCameraPullBackAndAcquire(t *testing.T) {
 	sampleA, sampleB := petriTestSample(2, "attention", 100), petriTestSample(11, "mlp", 200)
 	from, to := targetOf(&sampleA), targetOf(&sampleB)
 	view := petriArea{1, 7, 158, 40}
-	source, _, _ := petriCameraAt(view, from, to, 0)
-	overview, _, _ := petriCameraAt(view, from, to, .31)
-	tracking, reticle, _ := petriCameraAt(view, from, to, .52)
-	locked, _, _ := petriCameraAt(view, from, to, 1)
+	layout := newPetriLayout(from.layers)
+	source, _, _ := petriCameraAt(view, layout, from, to, 0)
+	overview, _, _ := petriCameraAt(view, layout, from, to, .31)
+	tracking, reticle, _ := petriCameraAt(view, layout, from, to, .52)
+	locked, _, _ := petriCameraAt(view, layout, from, to, 1)
 	if overview.scale >= source.scale || locked.scale <= tracking.scale ||
-		reticle != tracking.aim || tracking.aim.x <= source.aim.x ||
-		tracking.aim.x >= locked.aim.x || tracking.aim.y == source.aim.y ||
-		locked.aim != petriFocusPoint(to) {
+		reticle != tracking.aim || tracking.aim.y <= source.aim.y ||
+		tracking.aim.y >= locked.aim.y || locked.aim != layout.focus(to) {
 		t.Fatal("camera should pull back, track between both axes and zoom onto the target")
+	}
+}
+
+func TestPetriRectangularRoute(t *testing.T) {
+	for _, count := range []int{1, 2, 7, 12, 4096} {
+		layout := newPetriLayout(count)
+		for i := 1; i < count; i++ {
+			a, b := layout.center(i-1), layout.center(i)
+			if i%layout.columns == 0 {
+				if a.x != b.x || b.y-a.y != petriRowPitch {
+					t.Fatalf("%d layers: route broke on the turn into layer %d", count, i)
+				}
+			} else if a.y != b.y || abs(int(a.x-b.x)) != petriLayerPitch {
+				t.Fatalf("%d layers: layer %d skipped its neighbor", count, i)
+			}
+		}
+	}
+	layout := newPetriLayout(12)
+	start, end := petriTarget{layer: 1}, petriTarget{layer: 6}
+	for _, route := range [][2]petriTarget{{start, end}, {end, start}} {
+		from, to := route[0], route[1]
+		// Halfway lies on the vertical connection between layers 3 and 4.
+		turn := layout.route(from, to, .5)
+		if left := layout.center(3); turn != (petriPoint{left.x, left.y + petriRowPitch/2.0}) {
+			t.Fatalf("camera skipped the turn: %v", turn)
+		}
+	}
+}
+
+func TestPetriHUDAndCustomDuration(t *testing.T) {
+	var u UI
+	u.SetPetriTransitionDuration(1250 * time.Millisecond)
+	u.ObservePetri(petriTestSample(1, "attention", 50))
+	u.ObservePetri(petriTestSample(7, "mlp", 800))
+	u.Tick(DefaultPetriTransitionDuration)
+	if !u.Animating() {
+		t.Fatal("custom duration was ignored")
+	}
+	for _, size := range [][2]int{{160, 50}, {80, 24}, {48, 22}} {
+		var f render.Frame
+		f.Resize(size[0], size[1])
+		u.Draw(&f)
+		content := scopeFrameText(&f)
+		if got := strings.Contains(content, "TARGET PROFILE"); got != (size[0] >= 80) {
+			t.Errorf("unexpected target profile visibility at %v", size)
+		}
+		for _, label := range []string{"POSITION SCAN", "ACQUISITION", "SUBSYSTEM", "Step 800"} {
+			if got := strings.Contains(content, label); got != (size[0] == 160) {
+				t.Errorf("unexpected %q visibility at %v", label, size)
+			}
+		}
+	}
+	u.Tick(350 * time.Millisecond)
+	if u.Animating() || !u.Key('F') || u.petri.duration != 1250*time.Millisecond {
+		t.Fatal("transition did not stop or replay did not respect the custom duration")
+	}
+}
+
+func TestPetriProfileProjection(t *testing.T) {
+	var first, same, rotated render.Frame
+	area := petriArea{1, 1, 24, 9}
+	for _, frame := range []*render.Frame{&first, &same, &rotated} {
+		frame.Resize(26, 11)
+	}
+	drawPetriProfile(&first, area, .25)
+	drawPetriProfile(&same, area, .25)
+	drawPetriProfile(&rotated, area, .40)
+	if !slices.Equal(first.Cells, same.Cells) || slices.Equal(first.Cells, rotated.Cells) {
+		t.Fatal("projection should be deterministic at a given angle and change with time")
+	}
+	for i, cell := range first.Cells {
+		x, y := i%first.W, i/first.W
+		if cell.Rune != 0 && (x < area.x || x >= area.x+area.w || y < area.y || y >= area.y+area.h) {
+			t.Fatal("projection escaped its panel")
+		}
 	}
 }
 

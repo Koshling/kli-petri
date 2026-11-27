@@ -11,13 +11,16 @@ import (
 
 type Size struct{ W, H int }
 type Event struct {
-	Data      bool
-	Err       error
-	Technical *pretrain.TechnicalSample
-	Scope     *pretrain.ScopeSample
-	TextWall  *pretrain.TextWallSample
-	Petri     *pretrain.PetriSample
-	Overview  *pretrain.OverviewPassport
+	Data       bool
+	Historical bool
+	Restored   bool
+	Warning    error
+	Err        error
+	Technical  *pretrain.TechnicalSample
+	Scope      *pretrain.ScopeSample
+	TextWall   *pretrain.TextWallSample
+	Petri      *pretrain.PetriSample
+	Overview   *pretrain.OverviewPassport
 }
 
 type Input struct {
@@ -25,6 +28,7 @@ type Input struct {
 	Events <-chan Event
 	Size   func() (Size, error)
 	Out    io.Writer
+	Warn   func(error)
 }
 
 func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
@@ -41,8 +45,9 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 		}
 	}()
 	dirty := true
+	restoring := false
 	for {
-		active := ui.Animating()
+		active := !restoring && ui.Animating()
 		if active && anim == nil {
 			anim = time.NewTicker(time.Second / 30)
 			animC = anim.C
@@ -89,6 +94,15 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 			if e.Err != nil {
 				return e.Err
 			}
+			if e.Historical {
+				restoring = true
+			}
+			if e.Restored {
+				restoring = false
+			}
+			if e.Warning != nil && in.Warn != nil {
+				in.Warn(e.Warning)
+			}
 			if e.Technical != nil {
 				ui.Observe(*e.Technical)
 				dirty = ui.Tab == 2 || ui.Tab == 4
@@ -101,7 +115,11 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 				dirty = ui.ObserveTextWall(*e.TextWall) && (ui.Tab == 3 || ui.Tab == 4)
 			}
 			if e.Petri != nil {
-				ui.ObservePetri(*e.Petri)
+				if e.Historical {
+					ui.RestorePetri(*e.Petri)
+				} else {
+					ui.ObservePetri(*e.Petri)
+				}
 				dirty = ui.Tab == 0 || ui.Tab == 4
 			}
 			if e.Overview != nil {
@@ -111,6 +129,7 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 			if e.Data {
 				dirty = dirty || (e.Technical == nil && e.Scope == nil && e.TextWall == nil && e.Petri == nil && e.Overview == nil)
 			}
+			dirty = e.Restored || (dirty && !e.Historical)
 		case <-animC:
 			ui.Tick(time.Second / 30)
 			dirty = true

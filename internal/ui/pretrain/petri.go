@@ -84,8 +84,8 @@ func (s PetriSample) Validate() error {
 }
 
 const (
-	petriTransition = 700 * time.Millisecond
-	petriLocalMove  = 190 * time.Millisecond
+	DefaultPetriTransitionDuration = 900 * time.Millisecond
+	petriLocalMove                 = 190 * time.Millisecond
 )
 
 type petriTarget struct {
@@ -101,17 +101,31 @@ type petriState struct {
 	current, target, queued *PetriSample
 	from, lastRouteStart    petriTarget
 	elapsed, duration       time.Duration
+	transitionDuration      time.Duration
+	full                    bool
 	synthetic               bool
 }
 
+func (u *UI) SetPetriTransitionDuration(duration time.Duration) {
+	u.petri.transitionDuration = duration
+}
+
 func (u *UI) ObservePetri(sample PetriSample) {
+	u.observePetri(sample, u.Tab == 0)
+}
+
+func (u *UI) RestorePetri(sample PetriSample) {
+	u.observePetri(sample, false)
+}
+
+func (u *UI) observePetri(sample PetriSample, animate bool) {
 	s := &u.petri
 	s.synthetic = s.synthetic || sample.Synthetic
 	sample.TopK = slices.Clone(sample.TopK)
 	sort.SliceStable(sample.TopK, func(i, j int) bool {
 		return sample.TopK[i].Probability > sample.TopK[j].Probability
 	})
-	if u.Tab != 0 {
+	if !animate {
 		s.finishTransition()
 		s.current = &sample
 	} else {
@@ -140,19 +154,24 @@ func (s *petriState) observe(sample *PetriSample) {
 		s.current = sample
 		return
 	}
-	duration := petriTransition
-	if current.model == destination.model && current.layers == destination.layers &&
-		current.module == destination.module && abs(current.layer-destination.layer) == 1 {
-		duration = petriLocalMove
-	}
-	s.start(current, sample, duration)
-	if duration == petriTransition {
+	local := current.model == destination.model && current.layers == destination.layers &&
+		current.module == destination.module && abs(current.layer-destination.layer) == 1
+	s.start(current, sample, !local)
+	if !local {
 		s.lastRouteStart = current
 	}
 }
 
-func (s *petriState) start(from petriTarget, target *PetriSample, duration time.Duration) {
+func (s *petriState) start(from petriTarget, target *PetriSample, full bool) {
+	duration := petriLocalMove
+	if full {
+		duration = s.transitionDuration
+		if duration <= 0 {
+			duration = DefaultPetriTransitionDuration
+		}
+	}
 	s.from, s.target, s.elapsed, s.duration = from, target, 0, duration
+	s.full = full
 }
 
 func (s *petriState) replay() bool {
@@ -163,7 +182,7 @@ func (s *petriState) replay() bool {
 	if from.layers == 0 {
 		from = targetOf(s.current)
 	}
-	s.start(from, s.current, petriTransition)
+	s.start(from, s.current, true)
 	return true
 }
 
@@ -190,6 +209,7 @@ func (s *petriState) finishTransition() {
 		s.current = s.queued
 	}
 	s.target, s.queued, s.elapsed, s.duration = nil, nil, 0, 0
+	s.full = false
 }
 
 func (s *petriState) progress() float64 {
@@ -205,7 +225,7 @@ func (u *UI) drawPetri(f *render.Frame) {
 		return
 	}
 	s := &u.petri
-	if s.target != nil && s.duration == petriTransition {
+	if s.target != nil && s.full {
 		u.drawPetriTransition(f, petriArea{0, top, f.W, h})
 		return
 	}
