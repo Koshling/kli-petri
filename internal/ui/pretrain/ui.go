@@ -20,15 +20,20 @@ type RunState struct {
 }
 
 type UI struct {
-	Tab           int
-	Source        string
-	Technical     TechnicalState
-	scope         scopeState
-	textWall      textWallState
-	petri         petriState
-	passport      OverviewPassport
-	passportTimes [16]int64
-	Run           RunState
+	Tab               int
+	Source            string
+	Technical         TechnicalState
+	scope             scopeState
+	textWall          textWallState
+	petri             petriState
+	passport          OverviewPassport
+	passportSynthetic bool
+	SourceState       string
+	LastSourceData    time.Time
+	SourceErrors      uint64
+	drawTime          time.Time
+	passportTimes     [16]int64
+	Run               RunState
 }
 
 func (u *UI) Key(key rune) bool {
@@ -55,18 +60,61 @@ func (u *UI) Key(key rune) bool {
 	return true
 }
 
-func (u *UI) Draw(f *render.Frame) {
+// ClockStatus changes only when the visible header or probe readout changes.
+type ClockStatus struct {
+	age   int64
+	probe probeDisplay
+}
+
+func (u *UI) ClockStatus(now time.Time, w, h int) ClockStatus {
+	v := ClockStatus{age: -1}
+	if w >= 42 && u.Source != "" && !u.LastSourceData.IsZero() {
+		v.age = int64(max(0, now.Sub(u.LastSourceData)) / time.Second)
+		if v.age >= 60 {
+			v.age = v.age / 60 * 60
+		}
+	}
+	if u.Tab == 0 && h >= 4 && w >= 10 {
+		v.probe = u.petri.probe.display(now, w)
+	} else if u.Tab == 4 && w/4-4 >= 10 && h-4-overviewHeaderHeight(h-4) >= 3 {
+		v.probe = u.petri.probe.display(now, w/4-4)
+	}
+	return v
+}
+
+func (u *UI) Draw(f *render.Frame) { u.DrawAt(f, time.Now()) }
+
+func (u *UI) DrawAt(f *render.Frame, now time.Time) {
+	u.drawTime = now
 	fg := colors[u.Tab]
 	status := "NO DATA SOURCE"
 	if u.Source != "" {
-		status = "SOURCE: " + u.Source
-	}
-	if u.Run.RunID != "" {
-		run := u.Run.Status
-		if run == "" {
-			run = "active"
+		status = u.SourceState
+		if status == "" {
+			status = "SOURCE"
 		}
-		status += "  |  " + run
+		if u.Run.RunID != "" {
+			run := u.Run.Status
+			if run == "" {
+				run = "active"
+			}
+			status += " " + run
+		}
+		if f.W >= 42 {
+			age := u.ClockStatus(now, f.W, f.H).age
+			switch {
+			case age < 0:
+				status += "  |  age --"
+			case age < 60:
+				status += fmt.Sprintf("  |  age %ds", age)
+			default:
+				status += fmt.Sprintf("  |  age %dm", age/60)
+			}
+		}
+		if u.SourceErrors != 0 {
+			status += fmt.Sprintf("  |  ERR %d", u.SourceErrors)
+		}
+		status += "  |  " + u.Source
 	}
 	f.Text(0, 0, f.W, "KLI-Petri  |  Pretrain  |  "+status, render.White)
 	menu := ""
@@ -78,7 +126,7 @@ func (u *UI) Draw(f *render.Frame) {
 	}
 	f.Text(0, 1, f.W, menu, render.BrightBlack)
 	title := Tabs[u.Tab]
-	if u.Tab == 4 && (u.passport.Synthetic || u.petri.synthetic || u.scope.synthetic || u.textWall.synthetic || u.Technical.Latest.Status == "SYNTHETIC") {
+	if u.Tab == 4 && (u.passportSynthetic || u.petri.synthetic || u.scope.synthetic || u.textWall.synthetic || u.Technical.synthetic) {
 		title += " [SYNTHETIC DATA]"
 	}
 	if u.Tab == 0 && u.petri.synthetic {
@@ -90,7 +138,7 @@ func (u *UI) Draw(f *render.Frame) {
 	if u.Tab == 3 && u.textWall.synthetic {
 		title += " [SYNTHETIC DATA]"
 	}
-	if u.Tab == 2 && u.Technical.Seen && u.Technical.Latest.Status == "SYNTHETIC" {
+	if u.Tab == 2 && u.Technical.Seen && u.Technical.synthetic {
 		title += " [SYNTHETIC DATA]"
 	}
 	f.Text(0, 2, f.W, title, fg)
@@ -99,6 +147,7 @@ func (u *UI) Draw(f *render.Frame) {
 		return
 	}
 	if u.Tab == 0 {
+		drawProbe(f, 0, 3, f.W, u.petri.probe.display(now, f.W))
 		u.drawPetri(f)
 		return
 	}

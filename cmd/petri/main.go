@@ -24,7 +24,7 @@ func main() {
 	}
 }
 
-func run() error {
+func run() (runErr error) {
 	mode := flag.String("mode", "pretrain", "session mode: pretrain, finetune, inference")
 	input := flag.String("input", "", "optional .json or .jsonl file")
 	interval := flag.Duration("input-interval", 0, "optional delay between JSONL records (e.g. 1200ms)")
@@ -84,7 +84,7 @@ func run() error {
 	var warningCount uint64
 	var lastWarning error
 	defer func() {
-		s.Close()
+		runErr = errors.Join(runErr, s.Close())
 		if warningCount > 0 {
 			fmt.Fprintf(os.Stderr, "Skipped %d journal records (last: %v)\n", warningCount, lastWarning)
 		}
@@ -102,7 +102,7 @@ func run() error {
 			go app.ReadSourcePaced(ctx, *input, ch, *interval)
 		}
 	}
-	return app.Run(ctx, app.Input{Keys: s.Keys, Events: events, Out: os.Stdout, Warn: func(err error) { warningCount++; lastWarning = err }, Size: func() (app.Size, error) {
+	return app.Run(ctx, app.Input{Keys: s.Keys, InputError: s.InputError, Follow: live, Events: events, Out: os.Stdout, Warn: func(err error) { warningCount++; lastWarning = err }, Size: func() (app.Size, error) {
 		w, h, err := s.Size()
 		return app.Size{W: w, H: h}, err
 	}}, ui)

@@ -45,7 +45,7 @@ type journalDecoder struct {
 	legacy, started, ended bool
 	maxTime, maxStep       int64
 	run                    pretrain.RunState
-	fixedPrompt            string
+	fixedPrompt            pretrain.FixedPromptKey
 }
 
 func (d *journalDecoder) decode(line []byte) (Event, error) {
@@ -157,7 +157,7 @@ func (d *journalDecoder) decode(line []byte) (Event, error) {
 		return Event{}, err
 	}
 	if e.TextWall != nil {
-		prompt, err := e.TextWall.FixedPrompt(d.fixedPrompt)
+		prompt, err := e.TextWall.FixedPrompt(d.fixedPrompt, e.Packet)
 		if err != nil {
 			return Event{}, err
 		}
@@ -206,7 +206,7 @@ func decodeV1(env envelopeV1) (Event, error) {
 	e.Packet = &packet
 	switch {
 	case e.Technical != nil:
-		err = e.Technical.Validate()
+		err = e.Technical.ValidatePacket()
 	case e.Scope != nil:
 		e.Scope.Step = env.Step
 		err = e.Scope.ValidatePacket()

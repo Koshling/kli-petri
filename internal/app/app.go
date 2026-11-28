@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"time"
 
@@ -25,18 +27,34 @@ type Event struct {
 	Lifecycle  *pretrain.RunState
 }
 
+var ErrInputClosed = errors.New("terminal input closed")
+
 type Input struct {
-	Keys   <-chan rune
-	Events <-chan Event
-	Size   func() (Size, error)
-	Out    io.Writer
-	Warn   func(error)
+	InputError func() error
+	Follow     bool
+	Keys       <-chan rune
+	Events     <-chan Event
+	Size       func() (Size, error)
+	Out        io.Writer
+	Warn       func(error)
 }
 
 func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 	var frame render.Frame
 	var drawer render.Renderer
 	var last Size
+	var displayed pretrain.ClockStatus
+	size := func() (Size, error) {
+		s, err := in.Size()
+		s.W, s.H = render.LimitSize(s.W, s.H)
+		return s, err
+	}
+	if in.Events != nil && ui.Source != "" {
+		ui.SourceState = "READ"
+		if in.Follow {
+			ui.SourceState = "SYNC"
+		}
+	}
 	resize := time.NewTicker(250 * time.Millisecond)
 	defer resize.Stop()
 	var anim *time.Ticker
@@ -51,7 +69,7 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 	restoring := false
 	for {
 		if dirty {
-			sz, err := in.Size()
+			sz, err := size()
 			if err != nil {
 				return err
 			}
@@ -61,7 +79,9 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 			} else {
 				clear(frame.Cells)
 			}
-			ui.Draw(&frame)
+			now := time.Now()
+			ui.DrawAt(&frame, now)
+			displayed = ui.ClockStatus(now, frame.W, frame.H)
 			if err := drawer.Draw(in.Out, &frame); err != nil {
 				return err
 			}
@@ -83,8 +103,15 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 			return nil
 		case key, ok := <-in.Keys:
 			if !ok {
-				in.Keys = nil
-				continue
+				if ctx.Err() != nil {
+					return nil
+				}
+				if in.InputError != nil {
+					if err := in.InputError(); err != nil {
+						return fmt.Errorf("%w: %w", ErrInputClosed, err)
+					}
+				}
+				return ErrInputClosed
 			}
 			if key == 'q' || key == 'Q' || key == 3 {
 				return nil
@@ -97,6 +124,10 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 		case e, ok := <-in.Events:
 			if !ok {
 				in.Events = nil
+				if ui.Source != "" {
+					ui.SourceState = "EOF"
+					dirty = true
+				}
 				continue
 			}
 			if e.Err != nil {
@@ -105,11 +136,22 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 			if e.Historical {
 				restoring = true
 			}
+			now := time.Now()
 			if e.Restored {
 				restoring = false
+				if ui.Source != "" {
+					ui.SourceState = "FOLLOW"
+				}
 			}
-			if e.Warning != nil && in.Warn != nil {
-				in.Warn(e.Warning)
+			warning := e.Warning != nil
+			if warning {
+				ui.SourceErrors++
+				if in.Warn != nil {
+					in.Warn(e.Warning)
+				}
+			}
+			if e.Data && !e.Historical && e.Lifecycle == nil {
+				ui.LastSourceData = now
 			}
 			if e.Technical != nil {
 				ui.ObserveTechnicalPacket(*e.Technical, e.Packet)
@@ -123,17 +165,17 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 				dirty = ui.ObserveTextWallPacket(*e.TextWall, e.Packet) && (ui.Tab == 3 || ui.Tab == 4)
 			}
 			if e.Petri != nil {
-				dirty = ui.ObservePetriPacket(*e.Petri, e.Packet, e.Historical) && (ui.Tab == 0 || ui.Tab == 4)
+				dirty = ui.ObservePetriPacketAt(*e.Petri, e.Packet, e.Historical, now) && (ui.Tab == 0 || ui.Tab == 4)
 			}
 			if e.Overview != nil {
 				ui.ObserveOverviewPacket(*e.Overview, e.Packet)
 				dirty = ui.Tab == 4
 			}
 			if e.Lifecycle != nil {
-				ui.Run = *e.Lifecycle
+				ui.SetRunState(*e.Lifecycle)
 				dirty = true
 			}
-			dirty = e.Restored || (dirty && !e.Historical)
+			dirty = e.Restored || !e.Historical && (dirty || warning && ui.Source != "" || ui.ClockStatus(now, last.W, last.H) != displayed)
 		case <-animC:
 			dt := time.Second / 30
 			if ui.Tab == 0 {
@@ -143,11 +185,11 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 			}
 			dirty = ui.Tick(dt)
 		case <-resize.C:
-			sz, err := in.Size()
+			sz, err := size()
 			if err != nil {
 				return err
 			}
-			dirty = sz != last
+			dirty = sz != last || !restoring && ui.ClockStatus(time.Now(), sz.W, sz.H) != displayed
 		}
 	}
 }

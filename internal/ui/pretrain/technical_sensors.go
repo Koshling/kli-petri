@@ -18,8 +18,8 @@ type sharedLayout struct {
 }
 
 type sharedKey struct {
-	width, height, fans, temps, metricRows int
-	wide, status                           bool
+	width, height, fans, temps, metricRows, wideHeight int
+	status                                             bool
 }
 
 type sharedPanel struct {
@@ -34,38 +34,27 @@ func (t *TechnicalState) planShared(key sharedKey) sharedPanel {
 		return *p
 	}
 	*p = sharedPanel{key: key, w: key.width}
-	if key.fans+key.temps == 0 && !key.status {
-		return *p
-	}
-	maxH := key.height / 2
-	if key.wide {
+	if key.wideHeight > 0 {
 		p.x = key.width * 9 / 40
 		p.w -= 2 * p.x
-		p.h = min(maxH, 15)
-	} else {
+		p.h = key.wideHeight
+	} else if key.fans+key.temps > 0 || key.status {
+		maxH := key.height / 2
+		// At compact sizes, leave room for the most useful metric rows.
 		maxH = min(maxH, key.height-6, max(min(7, maxH), key.height-2-key.metricRows))
-		p.h = min(maxH, 8)
+		p.h = min(maxH, max(8, key.height/3))
 	}
 	if p.h < 3 {
 		p.h = 0
 		return *p
 	}
-	// Grow Shared only when it would reveal more readings.
 	p.layout = t.sensorLayout(p.w-4, t.sensorRows(p.h))
-	for h := p.h + 1; h <= maxH && p.layout.count() < key.fans+key.temps; h++ {
-		next := t.sensorLayout(p.w-4, t.sensorRows(h))
-		if next.count() > p.layout.count() {
-			p.h, p.layout = h, next
-		}
-	}
 	return *p
 }
 
 func (t *TechnicalState) hasStatus() bool {
 	return t.Latest.Status != "" && t.Latest.Status != "SYNTHETIC"
 }
-
-func (l sharedLayout) count() int { return l.fans.shown + l.temps.shown }
 
 func (g sensorGrid) rows() int {
 	if g.shown == 0 {
@@ -92,33 +81,24 @@ func (t *TechnicalState) sensorRows(h int) int {
 }
 
 func (t *TechnicalState) sensorLayout(w, rows int) sharedLayout {
-	total := len(t.fans) + len(t.temps)
-	var best sharedLayout
-	bestScore := -1
-	// Try the existing rotors and needles first, then fit denser grids.
-	for _, fanStyle := range [...][2]int{{25, 4}, {24, 2}, {25, 1}} {
-		for _, tempStyle := range [...][2]int{{18, 7}, {18, 5}, {18, 2}, {23, 1}} {
-			for fanRows := 0; fanRows <= rows; fanRows++ {
-				fans := gridForSensors(len(t.fans), w, fanRows, fanStyle[0], fanStyle[1])
-				temps := gridForSensors(len(t.temps), w, rows-fans.rows(), tempStyle[0], tempStyle[1])
-				if fans.shown+temps.shown < total && rows > 1 {
-					fans = gridForSensors(len(t.fans), w, min(fanRows, rows-1), fanStyle[0], fanStyle[1])
-					temps = gridForSensors(len(t.temps), w, rows-1-fans.rows(), tempStyle[0], tempStyle[1])
-				}
-				count := fans.shown + temps.shown
-				// Count first, then represent both groups and keep the larger drawings.
-				score := count*1000 + fans.height*fans.shown + temps.height*temps.shown
-				if fans.shown > 0 && temps.shown > 0 {
-					score += 250
-				}
-				if score > bestScore {
-					bestScore = score
-					best = sharedLayout{fans, temps, count < total}
-				}
-			}
+	var layout sharedLayout
+	// Choose maximum temperature coverage before considering rotors. For
+	// equal coverage the first (largest) style wins.
+	for _, style := range [...][2]int{{21, 9}, {20, 7}, {18, 5}, {18, 2}, {min(18, max(8, w)), 1}} {
+		grid := gridForSensors(len(t.temps), w, rows, style[0], style[1])
+		if grid.shown > layout.temps.shown {
+			layout.temps = grid
 		}
 	}
-	return best
+	remaining := rows - layout.temps.rows()
+	for _, style := range [...][2]int{{25, 4}, {24, 2}, {25, 1}} {
+		grid := gridForSensors(len(t.fans), w, remaining, style[0], style[1])
+		if grid.shown > layout.fans.shown {
+			layout.fans = grid
+		}
+	}
+	layout.overflow = layout.temps.shown < len(t.temps) || layout.fans.shown < len(t.fans)
+	return layout
 }
 
 func (u *UI) drawShared(f *render.Frame, y int, p sharedPanel) {
@@ -140,17 +120,26 @@ func (u *UI) drawShared(f *render.Frame, y int, p sharedPanel) {
 		return x + 2 + start, i / g.cols * g.height, end - start - 1
 	}
 	row := y + 1
-	for i, fan := range t.fans[:layout.fans.shown] {
-		sx, offset, sw := cell(layout.fans, i)
-		drawFan(f, sx, row+offset, sw, layout.fans.height, fan)
+	free := t.sensorRows(h) - layout.temps.rows() - layout.fans.rows()
+	if free >= 4 {
+		row++
+		free--
 	}
-	row += layout.fans.rows()
 	for i, temp := range t.temps[:layout.temps.shown] {
 		sx, offset, sw := cell(layout.temps, i)
 		drawTemperature(f, sx, row+offset, sw, layout.temps.height, temp)
 	}
-	if layout.overflow && t.sensorRows(h) > 1 {
-		f.Text(x+2, y+t.sensorRows(h), innerW, fmt.Sprintf("+%d fans / +%d temperatures", len(t.fans)-layout.fans.shown, len(t.temps)-layout.temps.shown), render.BrightBlack)
+	row += layout.temps.rows()
+	if layout.temps.shown > 0 && layout.fans.shown > 0 {
+		row += min(5, free/2)
+	}
+	for i, fan := range t.fans[:layout.fans.shown] {
+		sx, offset, sw := cell(layout.fans, i)
+		drawFan(f, sx, row+offset, sw, layout.fans.height, fan)
+	}
+	// Use the bottom frame for overflow so reporting it does not hide a sensor.
+	if layout.overflow {
+		f.Text(x+2, y+h-1, innerW, fmt.Sprintf(" +%d temps / +%d fans ", len(t.temps)-layout.temps.shown, len(t.fans)-layout.fans.shown), render.BrightBlack)
 	}
 	if status := t.Latest.Status; status != "" && status != "SYNTHETIC" && h > 3 {
 		f.Text(x+2, y+h-2, innerW, "STATUS  "+status, render.BrightBlack)

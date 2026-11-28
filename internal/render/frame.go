@@ -35,10 +35,16 @@ type Frame struct {
 	Cells []Cell
 }
 
-func (f *Frame) Resize(w, h int) {
-	if w < 0 || h < 0 || (w != 0 && h > int(^uint(0)>>1)/w) {
-		w, h = 0, 0
+// LimitSize caps one frame to 524288 cells (4 MiB with the current Cell).
+func LimitSize(w, h int) (int, int) {
+	if w < 0 || h < 0 {
+		return 0, 0
 	}
+	return min(w, 1024), min(h, 512)
+}
+
+func (f *Frame) Resize(w, h int) {
+	w, h = LimitSize(w, h)
 	n := w * h
 	if cap(f.Cells) < n {
 		f.Cells = make([]Cell, n)
@@ -53,7 +59,7 @@ func (f *Frame) Put(x, y int, c Cell) {
 	if x < 0 || y < 0 || x >= f.W || y >= f.H {
 		return
 	}
-	if !singleColumn(c.Rune) {
+	if c.Rune != 0 && !singleColumn(c.Rune) {
 		c.Rune = '?'
 	}
 	f.Cells[y*f.W+x] = c

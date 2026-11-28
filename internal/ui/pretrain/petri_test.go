@@ -41,13 +41,13 @@ func TestPetriLayout(t *testing.T) {
 		}
 		rows := strings.Split(screen, "\n")
 		side := size[0] * 38 / 100
-		upper, lower := rows[4], rows[4+(size[1]-4+1)/2]
+		upper, lower := rows[petriPanelTop], rows[petriPanelTop+(size[1]-petriPanelTop+1)/2]
 		focus := strings.Index(upper[side:size[0]-side], "FOCUS")
 		if !strings.Contains(upper[:side], "FOCUS MAP") ||
 			!strings.Contains(upper[size[0]-side:], "ACTIVATIONS") ||
 			!strings.Contains(lower[:side], "GRADIENTS") ||
 			!strings.Contains(lower[size[0]-side:], prediction) ||
-			focus < 0 || !strings.Contains(rows[7][side:size[0]-side], "Step 100") {
+			focus < 0 || !strings.Contains(rows[petriPanelTop+3][side:size[0]-side], "Step 100") {
 			t.Errorf("panels or focus values cross columns at %v", size)
 		}
 		if strings.Index(screen, `"first"`) > strings.Index(screen, `"later"`) {

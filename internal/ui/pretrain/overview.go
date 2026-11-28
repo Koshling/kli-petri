@@ -40,7 +40,10 @@ func (p OverviewPassport) Validate() error {
 	return nil
 }
 
-func (u *UI) ObserveOverview(p OverviewPassport) { u.passport = p }
+func (u *UI) ObserveOverview(p OverviewPassport) {
+	u.passport = p
+	u.passportSynthetic = u.passportSynthetic || p.Synthetic
+}
 
 func (p OverviewPassport) ValidatePacket(packet Packet) error {
 	if packet.Fields.Has("name") && !packet.Fields.Null("name") && strings.TrimSpace(p.Name) == "" {
@@ -58,6 +61,18 @@ func (u *UI) ObserveOverviewPacket(p OverviewPassport, packet *Packet) {
 		return
 	}
 	mergeFields(&u.passport, &p, packet.Fields, u.passportTimes[:], packet.Time)
+	u.passportSynthetic = u.passportSynthetic || p.Synthetic
+}
+
+func overviewHeaderHeight(h int) int {
+	if h <= 0 {
+		return 0
+	}
+	header := min(h, max(3, h/4))
+	if h >= 14 {
+		header = max(8, header)
+	}
+	return header
 }
 
 func (u *UI) drawOverview(f *render.Frame) {
@@ -66,10 +81,7 @@ func (u *UI) drawOverview(f *render.Frame) {
 	if h <= 0 {
 		return
 	}
-	header := min(h, max(3, h/4))
-	if h >= 14 {
-		header = max(8, header)
-	}
+	header := overviewHeaderHeight(h)
 	left := f.W * 3 / 5
 	u.drawOverviewPassport(f, petriArea{0, top, left, header}, petriArea{left, top, f.W - left, header})
 	modules := [...]func(*render.Frame, petriArea){u.overviewPetri, u.overviewScope, u.overviewTechnical, u.overviewText}
@@ -170,17 +182,20 @@ func groupedCount(n int64) string {
 
 func (u *UI) overviewPetri(f *render.Frame, a petriArea) {
 	u.panel(f, a.x, a.y, a.w, a.h, "PETRI", render.BrightGreen)
+	if a.h >= 3 {
+		drawProbe(f, a.x+2, a.y+1, a.w-4, u.petri.probe.display(u.drawTime, a.w-4))
+	}
 	s := u.petri.latest
 	if s == nil {
-		overviewLines(f, a, a.y+1, render.BrightBlack, "No focus samples")
+		overviewLines(f, a, a.y+2, render.BrightBlack, "No focus samples")
 		return
 	}
 	w := a.w - 4
-	mapH := min(12, max(0, a.h/2-2))
+	mapH := min(12, max(0, a.h/2-3))
 	if mapH >= 2 && w >= 10 {
-		drawPetriRail(f, a.x+2, a.y+1, w, mapH, targetOf(s), float64(*s.Focus.Layer))
+		drawPetriRail(f, a.x+2, a.y+2, w, mapH, targetOf(s), float64(*s.Focus.Layer))
 	}
-	row := a.y + mapH + 2
+	row := a.y + mapH + 3
 	if w >= 20 && a.h >= 26 {
 		drawPetriModule(f, a.x+2, row, w, s.Focus.Module)
 		row += 9

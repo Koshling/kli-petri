@@ -1,6 +1,7 @@
 package pretrain
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"slices"
 	"sort"
@@ -52,22 +53,28 @@ func (s TextWallSample) Validate() error {
 	return nil
 }
 
-// FixedPrompt checks the session invariant shared by the v1 reader and Text Wall.
-func (s TextWallSample) FixedPrompt(previous string) (string, error) {
+// FixedPromptKey keeps identity separate from the truncated display text.
+type FixedPromptKey struct {
+	digest [sha256.Size]byte
+	set    bool
+}
+
+func (s TextWallSample) FixedPrompt(previous FixedPromptKey, packet *Packet) (FixedPromptKey, error) {
 	if s.Kind != "fixed" {
 		return previous, nil
 	}
-	prompt := wallText(s.Prompt, 2048)
-	if previous == "" {
-		if strings.TrimSpace(prompt) == "" {
-			return previous, fmt.Errorf("first fixed generation requires a prompt")
-		}
-		return prompt, nil
+	present := s.Prompt != "" || packet != nil && packet.Fields.Has("prompt") && !packet.Fields.Null("prompt")
+	if !present && previous.set {
+		return previous, nil
 	}
-	if prompt != "" && prompt != previous {
+	if strings.TrimSpace(s.Prompt) == "" && !previous.set {
+		return previous, fmt.Errorf("first fixed generation requires a prompt")
+	}
+	next := FixedPromptKey{digest: sha256.Sum256([]byte(s.Prompt)), set: true}
+	if previous.set && next != previous {
 		return previous, fmt.Errorf("fixed generation changed the pinned prompt")
 	}
-	return previous, nil
+	return next, nil
 }
 
 const wallHistoryLimit = 48
@@ -80,6 +87,7 @@ type wallEntry struct {
 
 type textWallState struct {
 	fixedPrompt     string
+	fixedKey        FixedPromptKey
 	fixed, variable []wallEntry
 	timeline        wallTimeline
 	synthetic       bool
@@ -93,15 +101,19 @@ func (u *UI) ObserveTextWallPacket(s TextWallSample, packet *Packet) bool {
 	}
 	w := &u.textWall
 	history := &w.variable
-	prompt := wallText(s.Prompt, 2048)
+	var prompt string
 	if s.Kind == "fixed" {
 		history = &w.fixed
-		fixed, err := s.FixedPrompt(w.fixedPrompt)
+		fixed, err := s.FixedPrompt(w.fixedKey, packet)
 		if err != nil {
 			return false
 		}
-		w.fixedPrompt = fixed
-		prompt = ""
+		if !w.fixedKey.set {
+			w.fixedPrompt = wallText(s.Prompt, 2048)
+		}
+		w.fixedKey = fixed
+	} else {
+		prompt = wallText(s.Prompt, 2048)
 	}
 	w.synthetic = w.synthetic || s.Synthetic
 	entry := wallEntry{step: *s.Step, prompt: prompt, text: wallText(*s.Continuation, 8192),
