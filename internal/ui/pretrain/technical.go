@@ -16,6 +16,20 @@ const (
 
 const logicalCoresKnown = uint32(1) << 31
 
+const (
+	historyGPUCompute = iota
+	historyMemoryController
+	historyCoreClock
+	historyMemoryClock
+	historyGPUPower
+	historyCPU
+	historyRAM
+	historyCPUClock
+	technicalHistoryCount
+)
+
+const technicalHistoryLimit = 24
+
 type technicalMetric struct {
 	label, short, unit      string
 	current, limit, process *float64
@@ -31,9 +45,9 @@ func (s TechnicalSample) metrics() [2][]technicalMetric {
 			{label: "MEM CONTROLLER", short: "Mem ctrl", unit: "%", current: s.MemoryControllerPct, capacity: 100},
 			{label: "VRAM", unit: "GB", current: s.VRAMUsedGB, limit: s.VRAMTotalGB, process: s.TrainingVRAMGB, comparable: s.VRAMComparable},
 			{label: "GPU POWER", short: "GPU power", unit: "W", current: s.PowerW, limit: s.PowerLimitW},
-			{label: "CORE CLOCK", short: "Core clock", unit: "MHz", current: s.CoreClockMHz, history: 3},
-			{label: "MEM CLOCK", short: "Mem clock", unit: "MHz", current: s.MemoryClockMHz, history: 4},
-			{label: "POWER HISTORY", short: "Power hist", unit: "W", current: s.PowerW, history: 5},
+			{label: "CORE CLOCK", short: "Core clock", unit: "MHz", current: s.CoreClockMHz, history: historyCoreClock + 1},
+			{label: "MEM CLOCK", short: "Mem clock", unit: "MHz", current: s.MemoryClockMHz, history: historyMemoryClock + 1},
+			{label: "POWER HISTORY", short: "Power hist", unit: "W", current: s.PowerW, history: historyGPUPower + 1},
 			{label: "PCIE RX", short: "PCIe RX", unit: "MB/s", current: s.PCIeRXMBps},
 			{label: "PCIE TX", short: "PCIe TX", unit: "MB/s", current: s.PCIeTXMBps},
 			{label: "SHARED GPU MEMORY", short: "Shared GPU", unit: "GB", current: s.SharedGPUUsedGB, limit: s.SharedGPUTotalGB},
@@ -42,9 +56,9 @@ func (s TechnicalSample) metrics() [2][]technicalMetric {
 		{
 			{label: "CPU TOTAL", short: "CPU", unit: "%", current: s.CPUPercent, capacity: 100, process: s.TrainingCPUPct, comparable: s.CPUComparable},
 			{label: "RAM", unit: "GB", current: s.RAMUsedGB, limit: s.RAMTotalGB, process: s.TrainingRAMGB, comparable: s.RAMComparable},
-			{label: "CPU HISTORY", short: "CPU hist", unit: "%", current: s.CPUPercent, history: 6},
-			{label: "RAM HISTORY", short: "RAM hist", unit: "GB", current: s.RAMUsedGB, history: 7},
-			{label: "CPU CLOCK", short: "CPU clock", unit: "MHz", current: s.CPUClockMHz},
+			{label: "CPU HISTORY", short: "CPU hist", unit: "%", current: s.CPUPercent, history: historyCPU + 1},
+			{label: "RAM HISTORY", short: "RAM hist", unit: "GB", current: s.RAMUsedGB, history: historyRAM + 1},
+			{label: "CPU CLOCK", short: "CPU clock", unit: "MHz", current: s.CPUClockMHz, history: historyCPUClock + 1},
 			{label: "CPU POWER", short: "CPU power", unit: "W", current: s.CPUPowerW},
 			{label: "SYSTEM ENERGY", short: "System energy", unit: "Wh", current: s.SystemEnergyWh},
 			{label: "LEGACY ENERGY", short: "Energy (legacy)", unit: "Wh", current: s.EnergyWh},
@@ -176,6 +190,12 @@ func (u *UI) drawTechnical(f *render.Frame) {
 	split := false
 	for group, metrics := range t.Latest.metrics() {
 		for i, m := range metrics {
+			if group == gpuGroup && i == 4 && t.known[gpuGroup]&1 != 0 {
+				groups[group] = append(groups[group], technicalMetric{
+					label: "GPU COMPUTE HISTORY", short: "GPU hist", unit: "%",
+					current: t.Latest.GPUComputePct, history: historyGPUCompute + 1,
+				})
+			}
 			if t.known[group]&(1<<i) != 0 {
 				groups[group] = append(groups[group], m)
 				if i < 4 {
@@ -192,85 +212,69 @@ func (u *UI) drawTechnical(f *render.Frame) {
 	}
 
 	wide := f.W >= 120 && avail >= 30
-	metricRows := len(groups[otherGroup])
-	if t.known[otherGroup]&logicalCoresKnown != 0 {
-		metricRows += 2
-	}
-	shared := t.planShared(sharedKey{f.W, avail, len(t.fans), len(t.temps),
-		max(len(groups[gpuGroup]), metricRows), wide, t.hasStatus()})
-	sharedX, sharedW, sharedH := shared.x, shared.w, shared.h
-	sharedY := f.H - sharedH
-	mid := f.W / 2
-	u.panel(f, 0, top, mid+1, sharedY-top, "GPU", render.White)
-	u.panel(f, mid, top, f.W-mid, sharedY-top, "Other", render.White)
 	showCores := t.known[otherGroup]&logicalCoresKnown != 0
-	for side, metrics := range groups {
-		x, w := 2, mid-3
-		if side == otherGroup {
-			x, w = mid+2, f.W-mid-3
-		}
-		if wide {
-			mainCount := upper[side]
-			sideX, sideW := 2, sharedX-3
+	metricRows := max(len(groups[gpuGroup]), len(groups[otherGroup]))
+	if showCores {
+		metricRows = max(metricRows, len(groups[otherGroup])+2)
+	}
+	upperRow := top + 2
+	rowStride := min(8, max(5, f.H/8))
+	// Two three-line rows, with one blank row before the Shared header.
+	sharedHeight := 0
+	upperEnd := upperRow + rowStride + 3
+	if wide {
+		sharedHeight = f.H - (upperEnd + 1)
+	}
+	shared := t.planShared(sharedKey{
+		width: f.W, height: avail, fans: len(t.fans), temps: len(t.temps),
+		metricRows: metricRows, wideHeight: sharedHeight, status: t.hasStatus(),
+	})
+	sharedY := f.H - shared.h
+	mid := f.W / 2
+	if wide {
+		drawTechnicalOutline(f, top, mid, upperEnd)
+		for side, metrics := range groups {
+			x, w := 2, mid-3
+			sideX, sideW := 2, shared.x-3
 			if side == otherGroup {
-				sideX = sharedX + sharedW + 1
+				x, w = mid+2, f.W-mid-3
+				sideX = shared.x + shared.w + 1
 				sideW = f.W - sideX - 2
 			}
-			sideY := sharedY + 1
-			bottom := f.H - 1
-			if sharedH == 0 || len(metrics[mainCount:]) > bottom-sideY-2 {
-				sideX, sideW = x, w
-				sideY, bottom = top+min(14, (sharedY-top)/2), sharedY-1
-				u.drawMetricGrid(f, x, top+2, w, sideY-top-2, metrics[:mainCount], 2)
-			} else {
-				u.drawMetricGrid(f, x, top+2, w, sharedY-top-3, metrics[:mainCount], 2)
-				borderX := 0
-				if side == otherGroup {
-					borderX = f.W - 1
-				}
-				f.VLine(borderX, sharedY, sharedH-1, render.Cell{Rune: '|', FG: render.BrightBlack})
-				f.HLine(sideX-1, bottom, sideW+2, render.Cell{Rune: '-', FG: render.BrightBlack})
+			for i, m := range metrics[:upper[side]] {
+				start, end := i%2*w/2, (i%2+1)*w/2
+				u.drawMetric(f, x+start, upperRow+(i/2)*rowStride, end-start-1, 3, m)
 			}
-			u.drawMetricSide(f, sideX, sideY, sideW, bottom, metrics[mainCount:], side == otherGroup && showCores)
-		} else {
-			cores := side == otherGroup && showCores
-			bottom := sharedY - 1
-			metricBottom := bottom
-			if cores {
-				metricBottom -= 2
+			u.drawMetricSide(f, sideX, sharedY+1, sideW, f.H-1, metrics[upper[side]:], side == otherGroup && showCores)
+		}
+	} else {
+		u.panel(f, 0, top, mid+1, sharedY-top, "GPU", render.White)
+		u.panel(f, mid, top, f.W-mid, sharedY-top, "Extra", render.White)
+		for side, metrics := range groups {
+			x, w := 2, mid-3
+			if side == otherGroup {
+				x, w = mid+2, f.W-mid-3
 			}
-			u.drawMetricGrid(f, x, top+1, w, metricBottom-top-1, metrics, 1)
-			if cores && metricBottom > top {
-				coreY := min(metricBottom, top+1+len(metrics)*3)
-				drawLogicalCores(f, x, coreY, w, bottom, t.Latest.CPUCoresPct)
-			}
+			u.drawMetricSide(f, x, top+1, w, sharedY-1, metrics, side == otherGroup && showCores)
 		}
 	}
-	if sharedH != 0 {
+	if shared.h != 0 {
 		u.drawShared(f, sharedY, shared)
 	}
 }
 
-func (u *UI) drawMetricGrid(f *render.Frame, x, y, w, h int, metrics []technicalMetric, cols int) {
-	if len(metrics) == 0 || h <= 0 || w < 1 {
-		return
-	}
-	cols = min(len(metrics), cols)
-	rows := (len(metrics) + cols - 1) / cols
-	stride := min(6, max(1, h/rows))
-	height := min(3, stride)
-	count := min(len(metrics), (h/stride)*cols)
-	if count < len(metrics) && h > 1 {
-		count = min(count, (h-1)*cols)
-	}
-	for i, m := range metrics[:count] {
-		start := i % cols * w / cols
-		end := (i%cols + 1) * w / cols
-		u.drawMetric(f, x+start, y+i/cols*stride, end-start-1, height, m)
-	}
-	if count < len(metrics) && h > 1 {
-		f.Text(x, y+h-1, w, fmt.Sprintf("+%d readings", len(metrics)-count), render.BrightBlack)
-	}
+func drawTechnicalOutline(f *render.Frame, y, mid, upperEnd int) {
+	edge := render.Cell{Rune: '-', FG: render.BrightBlack}
+	wall := render.Cell{Rune: '|', FG: render.BrightBlack}
+	f.HLine(0, y, f.W, edge)
+	f.HLine(0, f.H-1, f.W, edge)
+	f.VLine(0, y+1, f.H-y-2, wall)
+	f.VLine(f.W-1, y+1, f.H-y-2, wall)
+	// This edge separates GPU from Extra above Shared. Their wings have
+	// no horizontal border between the upper and lower readings.
+	f.VLine(mid, y+1, upperEnd-y-1, wall)
+	f.Text(2, y, mid-3, " GPU ", render.White)
+	f.Text(mid+2, y, f.W-mid-3, " Extra ", render.White)
 }
 
 func (u *UI) drawMetricSide(f *render.Frame, x, y, w, bottom int, metrics []technicalMetric, cores bool) {
@@ -279,12 +283,19 @@ func (u *UI) drawMetricSide(f *render.Frame, x, y, w, bottom int, metrics []tech
 		room = max(0, room-2)
 	}
 	if len(metrics) > room {
-		u.drawMetricGrid(f, x, y, w, room, metrics, 1)
+		shown := room
+		if room > 1 {
+			shown--
+			f.Text(x, y+shown, w, fmt.Sprintf("+%d readings", len(metrics)-shown), render.BrightBlack)
+		}
+		for i, m := range metrics[:shown] {
+			u.drawMetric(f, x, y+i, w, 1, m)
+		}
 		y += room
 	} else if len(metrics) > 0 {
-		stride := min(3, room/len(metrics))
+		stride := min(4, room/len(metrics))
 		for _, m := range metrics {
-			u.drawMetric(f, x, y, w, min(stride, 2), m)
+			u.drawMetric(f, x, y, w, min(stride, 3), m)
 			y += stride
 		}
 	}
@@ -315,6 +326,11 @@ func (u *UI) drawMetric(f *render.Frame, x, y, w, h int, m technicalMetric) {
 	}
 	f.Text(x, y, w, label, render.BrightBlack)
 	if m.history > 0 {
+		if h >= 3 {
+			f.Text(x, y+1, w, technicalSpark(u.Technical.History[m.history-1], w), render.White)
+			f.Text(x, y+2, w, reading, render.White)
+			return
+		}
 		offset := len(label) + 1
 		f.Text(x+offset, y, w-offset, technicalSpark(u.Technical.History[m.history-1], w-offset), render.White)
 	}

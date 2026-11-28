@@ -69,17 +69,18 @@ func (t *TechnicalState) observeMeasurements(s TechnicalSample, p *Packet, at in
 		{"gpu_compute_pct", s.GPUComputePct}, {"memory_controller_pct", s.MemoryControllerPct},
 		{"core_clock_mhz", s.CoreClockMHz}, {"memory_clock_mhz", s.MemoryClockMHz},
 		{"power_w", s.PowerW}, {"cpu_pct", s.CPUPercent}, {"ram_used_gb", s.RAMUsedGB},
+		{"cpu_clock_mhz", s.CPUClockMHz},
 	} {
 		if item.value == nil || p != nil && !p.Fields.Has(item.name) {
 			continue
 		}
-		t.History[i] = insertPoint(t.History[i], timedPoint{time: at, value: *item.value}, 24)
+		t.History[i] = insertPoint(t.History[i], timedPoint{time: at, value: *item.value}, technicalHistoryLimit)
 		switch i {
-		case 0:
+		case historyGPUCompute:
 			t.stats[0].observe(item.value)
-		case 5:
+		case historyCPU:
 			t.stats[1].observe(item.value)
-		case 4:
+		case historyGPUPower:
 			t.stats[2].observe(item.value)
 		}
 	}
@@ -188,7 +189,7 @@ func (t *TechnicalState) mergeTemperature(s TemperatureSample, fields Fields, at
 }
 
 func technicalSpark(points []timedPoint, width int) string {
-	var values [24]float64
+	var values [technicalHistoryLimit]float64
 	for i, p := range points {
 		values[i] = p.value
 	}

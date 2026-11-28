@@ -37,7 +37,7 @@ func TestTechnicalAdaptiveSensorBounds(t *testing.T) {
 			Sensor: Sensor{fmt.Sprint(i), fmt.Sprintf("Sensor%02d", i), "GPU"}, Celsius: readingPtr(63), ThrottleC: readingPtr(83),
 		})
 	}
-	for _, size := range [][2]int{{80, 24}, {160, 50}, {240, 70}} {
+	for _, size := range [][2]int{{80, 24}, {119, 55}, {120, 36}, {160, 50}, {240, 70}} {
 		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
 			u := &UI{Tab: 2}
 			u.Observe(s)
@@ -46,11 +46,11 @@ func TestTechnicalAdaptiveSensorBounds(t *testing.T) {
 			u.Draw(&f)
 			p := u.Technical.shared
 			y := f.H - p.h
-			if p.layout.fans.shown < 1 || p.layout.temps.shown < 1 ||
+			if p.layout.temps.shown < 1 ||
 				p.layout.fans.rows()+p.layout.temps.rows() > p.h-2 {
 				t.Fatalf("invalid sensor layout: %+v", p)
 			}
-			if p.layout.overflow && !strings.Contains(technicalRow(&f, f.H-2), "temperatures") {
+			if p.layout.overflow && !strings.Contains(technicalRow(&f, f.H-1), "temps") {
 				t.Fatal("collapsed sensors are not indicated")
 			}
 			for row := y + 1; row < f.H-1; row++ {
@@ -58,10 +58,18 @@ func TestTechnicalAdaptiveSensorBounds(t *testing.T) {
 					t.Fatalf("Shared content overwrote its edge on row %d", row)
 				}
 			}
-			for x := 0; x < f.W; x++ {
-				if f.Cells[(y-1)*f.W+x].Rune != '-' {
-					t.Fatalf("upper content overwrote its bottom edge at x=%d", x)
+			withoutFans := (&TechnicalState{temps: u.Technical.temps}).sensorLayout(p.w-4, u.Technical.sensorRows(p.h))
+			if p.layout.temps != withoutFans.temps {
+				t.Fatal("adding fans displaced or shrank temperatures")
+			}
+			u.Tick(time.Second / 3)
+			for i, fan := range u.Technical.fans {
+				if (fan.phase > 0) != (i < p.layout.fans.shown) {
+					t.Fatalf("fan %d animation does not match visibility", i)
 				}
+			}
+			if p.layout.fans.shown == 0 && u.Animating() {
+				t.Fatal("the ticker should stop when temperatures occupy the entire panel")
 			}
 			var rows []string
 			for row := 4; row < f.H; row++ {
@@ -160,4 +168,21 @@ func TestTechnicalTemperatureThresholds(t *testing.T) {
 		}
 	}
 	t.Fatal("no throttle marker on the scale")
+}
+
+func TestTechnicalCPUClockHistoryUsesMeasuredPackets(t *testing.T) {
+	var u UI
+	for i := range technicalHistoryLimit + 5 {
+		s, p := packetFor[TechnicalSample](t, fmt.Sprintf(`{"cpu_clock_mhz":%d}`, 3000+i), int64(i*2))
+		u.ObserveTechnicalPacket(s, p)
+	}
+	absent, p := packetFor[TechnicalSample](t, `{"gpu_compute_pct":60}`, 80)
+	u.ObserveTechnicalPacket(absent, p)
+	late, p := packetFor[TechnicalSample](t, `{"cpu_clock_mhz":2999}`, 53)
+	u.ObserveTechnicalPacket(late, p)
+	h := u.Technical.History[historyCPUClock]
+	if len(h) != technicalHistoryLimit || h[len(h)-2].time != 54 || h[len(h)-3].value != 2999 ||
+		h[len(h)-1].time != 56 || *u.Technical.Latest.CPUClockMHz != 3028 {
+		t.Fatalf("unexpected CPU clock history: %+v", h)
+	}
 }

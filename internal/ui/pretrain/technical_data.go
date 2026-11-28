@@ -80,7 +80,7 @@ type TechnicalState struct {
 	Seen                    bool
 	synthetic               bool
 	Latest                  TechnicalSample
-	History                 [7][]timedPoint
+	History                 [technicalHistoryCount][]timedPoint
 	packetTimes             [48]int64
 	pairTimes               [3]int64
 	fanTimes, tempTimes     [maxTechnicalSensors][6]int64
