@@ -37,7 +37,7 @@ func TestScopeSwitchKeepsSparseSignals(t *testing.T) {
 	if screen := scopeFrameText(&frame); !strings.Contains(screen, "v Validation 1.5 @25") || !strings.Contains(screen, "[SYNTHETIC DATA]") {
 		t.Fatal("first sparse validation sample and source label should be visible")
 	}
-	for range 4 {
+	for range 3 {
 		if !u.Key('s') {
 			t.Fatal("scope did not handle signal key")
 		}

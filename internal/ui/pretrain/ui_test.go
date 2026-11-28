@@ -31,9 +31,12 @@ func TestTabsAndLayout(t *testing.T) {
 func TestTechnicalCardsAndCenteredShared(t *testing.T) {
 	compute, controller, clock, rpm, temp := 75.0, 40.0, 1800.0, 1200.0, 62.0
 	u := &UI{Tab: 2}
-	u.Observe(TechnicalSample{GPUComputePct: &compute, MemoryControllerPct: &controller, CoreClockMHz: &clock, FanRPM: &rpm, GPUTempC: &temp})
+	sample := TechnicalSample{GPUComputePct: &compute, MemoryControllerPct: &controller,
+		CoreClockMHz: &clock, FanRPM: &rpm, Fan2RPM: &rpm, GPUTempC: &temp,
+		HotspotC: &temp, VRAMTempC: &temp, CPUCoresPct: []float64{25, 50}}
+	u.Observe(sample)
 	clock = 1900
-	u.Observe(TechnicalSample{GPUComputePct: &compute, MemoryControllerPct: &controller, CoreClockMHz: &clock, FanRPM: &rpm, GPUTempC: &temp})
+	u.Observe(sample)
 	var f render.Frame
 	f.Resize(160, 50)
 	u.Draw(&f)
@@ -63,7 +66,7 @@ func TestTechnicalCardsAndCenteredShared(t *testing.T) {
 		t.Fatal("Shared should be inset equally on both sides")
 	}
 	if sides := row(36); !strings.Contains(sides[:36], "CORE CLOCK") ||
-		!strings.Contains(row(39)[124:], "LOGICAL CORES") || sides[0] != '|' || sides[len(sides)-1] != '|' {
+		!strings.Contains(row(36)[124:], "LOGICAL CORES") || sides[0] != '|' || sides[len(sides)-1] != '|' {
 		t.Fatal("GPU and Other should continue alongside Shared")
 	}
 	if sensors := row(40); !strings.Contains(sensors, "GPU") || !strings.Contains(sensors, "HOTSPOT") || !strings.Contains(sensors, "VRAM") {
@@ -78,12 +81,12 @@ func TestTechnicalGaugeAndAnimation(t *testing.T) {
 	temp, rpm := 63.0, 1500.0
 	u := &UI{Tab: 2}
 	u.Observe(TechnicalSample{GPUTempC: &temp, FanRPM: &rpm, Status: "SYNTHETIC"})
-	if !u.Animating() {
-		t.Fatal("fan should animate")
-	}
 	var f render.Frame
 	f.Resize(80, 24)
 	u.Draw(&f)
+	if !u.Animating() {
+		t.Fatal("fan should animate")
+	}
 	foundGauge := false
 	for _, c := range f.Cells {
 		if c.Rune == 'O' {
@@ -94,9 +97,9 @@ func TestTechnicalGaugeAndAnimation(t *testing.T) {
 	if !foundGauge {
 		t.Fatal("gauge absent at 80x24")
 	}
-	old := u.Technical.FanPhase
+	old := u.Technical.fans[0].phase
 	u.Tick(time.Second / 30)
-	if u.Technical.FanPhase == old {
+	if u.Technical.fans[0].phase == old {
 		t.Fatal("fan did not advance")
 	}
 	u.Tab = 0
