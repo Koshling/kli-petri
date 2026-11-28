@@ -87,7 +87,7 @@ func TestFollowLargeJournalAndOversizedRecord(t *testing.T) {
 	for range 192 {
 		appendJournal(t, path, chunk)
 	} // 12 MiB on disk, with a 64 KiB generator.
-	appendJournal(t, path, "\n{}\n")
+	appendJournal(t, path, "\n{\"type\":\"technical\",\"technical\":{\"power_w\":124}}\n")
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	events := make(chan Event)

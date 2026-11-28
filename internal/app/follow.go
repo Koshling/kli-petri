@@ -47,6 +47,7 @@ func followSource(ctx context.Context, path string, events chan<- Event) error {
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	var line []byte
+	var dec journalDecoder
 	var offset, lineNo int64
 	oversized, restoring := false, true
 	recovered := func() bool {
@@ -62,37 +63,16 @@ func followSource(ctx context.Context, path string, events chan<- Event) error {
 	for ctx.Err() == nil {
 		part, err := reader.ReadSlice('\n')
 		offset += int64(len(part))
-		part = bytes.TrimSuffix(part, []byte{'\n'})
-		if !oversized {
-			if len(part) > maxJournalLine-len(line) {
-				oversized = true
-			} else {
-				line = append(line, part...)
-			}
-		}
+		line, oversized = appendJournalPart(line, part, oversized)
 		switch {
 		case err == nil:
 			lineNo++
 			if offset > initial.Size() && !recovered() {
 				return nil
 			}
-			var event Event
-			var decodeErr error
-			switch {
-			case oversized:
-				decodeErr = fmt.Errorf("record exceeds %d bytes", maxJournalLine)
-			default:
-				record := bytes.TrimSpace(line)
-				if len(record) != 0 {
-					if !validObject(record) {
-						decodeErr = fmt.Errorf("expected a JSON object")
-					} else {
-						event, decodeErr = decodeRecord(record)
-					}
-				}
-			}
-			if decodeErr != nil {
-				event.Warning = fmt.Errorf("journal line %d: %w", lineNo, decodeErr)
+			event := journalEvent(&dec, line, oversized, lineNo)
+			if event.Err != nil {
+				return event.Err
 			}
 			if event.Data || event.Warning != nil {
 				event.Historical = restoring
@@ -125,4 +105,12 @@ func followSource(ctx context.Context, path string, events chan<- Event) error {
 		}
 	}
 	return nil
+}
+
+func appendJournalPart(line, part []byte, oversized bool) ([]byte, bool) {
+	part = bytes.TrimSuffix(part, []byte{'\n'})
+	if oversized || len(part) > maxJournalLine-len(line) {
+		return line, true
+	}
+	return append(line, part...), false
 }

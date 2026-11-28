@@ -60,13 +60,14 @@ func TestScopeSwitchKeepsSparseSignals(t *testing.T) {
 
 func TestScopeHistoryLimit(t *testing.T) {
 	var u UI
+	value := 1.0
 	for i := range scopeHistoryLimit + 10 {
 		step := int64(i)
-		u.ObserveScope(ScopeSample{Step: &step})
+		u.ObserveScope(ScopeSample{Step: &step, TrainingLoss: &value})
 	}
 	late := int64(0)
-	u.ObserveScope(ScopeSample{Step: &late})
-	if got := u.scope.samples; len(got) != scopeHistoryLimit || *got[0].Step != 10 || *got[len(got)-1].Step != scopeHistoryLimit+9 {
+	u.ObserveScope(ScopeSample{Step: &late, TrainingLoss: &value})
+	if got := u.scope.series[scopeTrain].points; len(got) != scopeHistoryLimit || got[0].step != 10 || got[len(got)-1].step != scopeHistoryLimit+9 {
 		t.Fatal("scope should retain the newest steps in a bounded window")
 	}
 }

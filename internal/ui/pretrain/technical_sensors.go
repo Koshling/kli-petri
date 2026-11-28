@@ -236,7 +236,7 @@ func (s TemperatureSample) color() render.Color {
 	if s.Celsius == nil {
 		return render.BrightBlack
 	}
-	if s.ThrottleC != nil && *s.Celsius >= *s.ThrottleC {
+	if finiteReading(s.ThrottleC) && finiteReading(s.Celsius) && *s.Celsius >= *s.ThrottleC {
 		return render.BrightYellow
 	}
 	return render.White
@@ -277,10 +277,10 @@ func drawTemperatureScale(f *render.Frame, x, y, w int, s TemperatureSample, fra
 	}
 	position := func(v float64) int { return x + int(math.Round(fraction(v)*float64(w-1))) }
 	f.HLine(x, y, w, render.Cell{Rune: '.', FG: render.BrightBlack})
-	if s.Celsius != nil {
+	if finiteReading(s.Celsius) {
 		f.Put(position(*s.Celsius), y, render.Cell{Rune: '^', FG: s.color()})
 	}
-	if s.ThrottleC != nil {
+	if finiteReading(s.ThrottleC) {
 		f.Put(position(*s.ThrottleC), y, render.Cell{Rune: '!', FG: render.BrightYellow})
 	}
 }
@@ -299,14 +299,14 @@ func drawGauge(f *render.Frame, x, y, w, h int, s TemperatureSample, fraction fu
 		dx, dy := point(float64(i)/22, radius, height)
 		f.Put(cx+dx, cy+dy, render.Cell{Rune: '.', FG: render.BrightBlack})
 	}
-	if s.Celsius != nil {
+	if finiteReading(s.Celsius) {
 		dx, dy := point(fraction(*s.Celsius), radius-1, height-1)
 		steps := max(1, abs(dx), abs(dy))
 		for i := 1; i <= steps; i++ {
 			f.Put(cx+dx*i/steps, cy+dy*i/steps, render.Cell{Rune: '*', FG: s.color()})
 		}
 	}
-	if s.ThrottleC != nil {
+	if finiteReading(s.ThrottleC) {
 		dx, dy := point(fraction(*s.ThrottleC), radius, height)
 		f.Put(cx+dx, cy+dy, render.Cell{Rune: '!', FG: render.BrightYellow})
 	}

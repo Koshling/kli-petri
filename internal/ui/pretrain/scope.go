@@ -9,13 +9,13 @@ import (
 	"github.com/Koshling/kli-petri/internal/render"
 )
 
-// ScopeSample is a provisional JSONL record. Nil measurements are absent.
+// ScopeSample is an ASCIIloscope payload. Packet distinguishes omission from null.
 type ScopeSample struct {
 	Step            *int64   `json:"step"`
 	TrainingLoss    *float64 `json:"training_loss"`
 	Perplexity      *float64 `json:"perplexity"`
 	ValidationLoss  *float64 `json:"validation_loss"`
-	GradientNorm    *float64 `json:"gradient_norm"` // Before clipping.
+	GradientNorm    *float64 `json:"gradient_norm"` // Global parameter-gradient L2 norm after unscale and before clipping.
 	ClippingLimit   *float64 `json:"gradient_clip_threshold"`
 	Entropy         *float64 `json:"prediction_entropy"`
 	Accuracy        *float64 `json:"token_accuracy"` // Fraction in [0,1].
@@ -28,38 +28,160 @@ type ScopeSample struct {
 	Synthetic       bool     `json:"synthetic"`
 }
 
+func (s ScopeSample) ValidatePacket() error {
+	for _, v := range []*int64{s.TotalSteps, s.Tokens, s.TargetTokens} {
+		if v != nil && *v < 0 {
+			return fmt.Errorf("asciiloscope counts must be nonnegative")
+		}
+	}
+	bounded := [...]struct {
+		name   string
+		value  *float64
+		lo, hi float64
+	}{
+		{"token_accuracy", s.Accuracy, 0, 1}, {"perplexity", s.Perplexity, 1, math.Inf(1)},
+		{"gradient_norm", s.GradientNorm, 0, math.Inf(1)}, {"gradient_clip_threshold", s.ClippingLimit, 0, math.Inf(1)},
+		{"prediction_entropy", s.Entropy, 0, math.Inf(1)}, {"tokens_per_second", s.TokensPerSecond, 0, math.Inf(1)},
+		{"step_time_ms", s.StepTimeMS, 0, math.Inf(1)},
+	}
+	for _, field := range bounded {
+		if finiteReading(field.value) && (*field.value < field.lo || *field.value > field.hi) {
+			return fmt.Errorf("asciiloscope %s out of range", field.name)
+		}
+	}
+	return nil
+}
+
 const scopeHistoryLimit = 256
 
+type timedPoint struct {
+	time, step int64
+	value      float64
+}
+
+func insertPoint(points []timedPoint, p timedPoint, limit int) []timedPoint {
+	at := sort.Search(len(points), func(i int) bool { return points[i].time > p.time })
+	if len(points) == limit {
+		if at > 0 {
+			copy(points[:at-1], points[1:at])
+			points[at-1] = p
+		}
+		return points
+	}
+	return slices.Insert(points, at, p)
+}
+
+type scopeSeries struct {
+	at, step int64
+	current  *float64
+	points   []timedPoint
+}
+
+type scopeCounter struct {
+	at      int64
+	current *int64
+	special float64
+}
+
+func (c scopeCounter) reading() string {
+	if !finite(c.special) {
+		return fmt.Sprint(c.special)
+	}
+	return scopeCount(c.current)
+}
+
 type scopeState struct {
-	samples   []ScopeSample
+	series    [scopeMetricCount + 1]scopeSeries
+	counters  [3]scopeCounter
+	seen      bool
+	step      int64
 	selected  int
 	synthetic bool
 	bestLoss  *float64
 }
 
-func (u *UI) ObserveScope(sample ScopeSample) {
+func (u *UI) ObserveScope(sample ScopeSample) { u.ObserveScopePacket(sample, nil) }
+
+func (u *UI) ObserveScopePacket(sample ScopeSample, packet *Packet) {
 	if sample.Step == nil || *sample.Step < 0 {
 		return
 	}
 	s := &u.scope
+	at, step := *sample.Step, *sample.Step
+	if packet != nil {
+		at = packet.Time
+	}
+	s.seen = true
+	s.step = max(step, s.step)
 	s.synthetic = s.synthetic || sample.Synthetic
-	if v := sample.TrainingLoss; v != nil && !math.IsNaN(*v) && !math.IsInf(*v, 0) && (s.bestLoss == nil || *v < *s.bestLoss) {
-		best := *v
-		s.bestLoss = &best
+	values := [...]struct {
+		name  string
+		value *float64
+	}{
+		{"training_loss", sample.TrainingLoss}, {"validation_loss", sample.ValidationLoss},
+		{"gradient_norm", sample.GradientNorm}, {"prediction_entropy", sample.Entropy},
+		{"token_accuracy", sample.Accuracy}, {"learning_rate", sample.LearningRate},
+		{"gradient_clip_threshold", sample.ClippingLimit}, {"tokens_per_second", sample.TokensPerSecond},
+		{"step_time_ms", sample.StepTimeMS}, {"perplexity", sample.Perplexity},
 	}
-	at := sort.Search(len(s.samples), func(i int) bool { return *s.samples[i].Step > *sample.Step })
-	if len(s.samples) == scopeHistoryLimit {
-		if at == 0 {
-			return
+	for i, v := range values {
+		if packet == nil && v.value == nil || packet != nil && !packet.Fields.Has(v.name) {
+			continue
 		}
-		copy(s.samples[:at-1], s.samples[1:at])
-		s.samples[at-1] = sample
-		return
+		series := &s.series[i]
+		if at >= series.at {
+			series.at, series.step, series.current = at, step, v.value
+		}
+		if v.value == nil {
+			continue
+		}
+		if i < scopeMetricCount {
+			series.points = insertPoint(series.points, timedPoint{at, step, *v.value}, scopeHistoryLimit)
+		}
+		if i == scopeTrain && finite(*v.value) && (s.bestLoss == nil || *v.value < *s.bestLoss) {
+			s.bestLoss = v.value
+		}
 	}
-	if s.samples == nil {
-		s.samples = make([]ScopeSample, 0, scopeHistoryLimit)
+	for i, v := range [...]struct {
+		name  string
+		value *int64
+	}{
+		{"total_steps", sample.TotalSteps}, {"processed_tokens", sample.Tokens}, {"target_tokens", sample.TargetTokens},
+	} {
+		if packet == nil && v.value == nil || packet != nil && !packet.Fields.Has(v.name) || at < s.counters[i].at {
+			continue
+		}
+		c := scopeCounter{at: at, current: v.value}
+		if packet != nil {
+			c.special = packet.SpecialCounts[v.name]
+		}
+		s.counters[i] = c
 	}
-	s.samples = slices.Insert(s.samples, at, sample)
+}
+
+func (s *scopeState) reading(i int) string {
+	p := s.series[i].current
+	if p == nil {
+		return "--"
+	}
+	v := *p
+	if i == scopeAccuracy && finite(v) {
+		v *= 100
+	}
+	return fmt.Sprintf("%.4g", v)
+}
+
+func (s *scopeState) domain(traces [scopeMetricCount][]render.PlotPoint) (int64, int64) {
+	if !s.seen {
+		return -1, -1
+	}
+	first := s.step
+	for _, trace := range traces {
+		if len(trace) != 0 {
+			first = min(first, trace[0].Step)
+		}
+	}
+	return first, s.step
 }
 
 const (
@@ -87,20 +209,22 @@ var scopeSignals = [...]struct {
 
 func (s *scopeState) traces() [scopeMetricCount][]render.PlotPoint {
 	var traces [scopeMetricCount][]render.PlotPoint
-	for _, sample := range s.samples {
-		values := [...]*float64{sample.TrainingLoss, sample.ValidationLoss, sample.GradientNorm, sample.Entropy, sample.Accuracy, sample.LearningRate, sample.ClippingLimit, sample.TokensPerSecond, sample.StepTimeMS}
-		for i, v := range values {
-			if v == nil {
-				continue
-			}
-			n := *v
-			if i == scopeAccuracy {
+	for i := range traces {
+		series := s.series[i].points
+		if len(series) == 0 {
+			continue
+		}
+		points := make([]render.PlotPoint, 0, len(series))
+		for _, p := range series {
+			n := p.value
+			if i == scopeAccuracy && finite(n) {
 				n *= 100
 			}
-			if !math.IsNaN(n) && !math.IsInf(n, 0) {
-				traces[i] = append(traces[i], render.PlotPoint{Step: *sample.Step, Value: n})
-			}
+			points = append(points, render.PlotPoint{Step: p.step, Value: n})
 		}
+		// The visual axis stays in training steps; freshness and eviction use time.
+		sort.SliceStable(points, func(a, b int) bool { return points[a].Step < points[b].Step })
+		traces[i] = points
 	}
 	return traces
 }
@@ -112,26 +236,22 @@ func (u *UI) drawScope(f *render.Frame) {
 		return
 	}
 	s := &u.scope
-	first, last := int64(-1), int64(-1)
-	if len(s.samples) > 0 {
-		first = *s.samples[0].Step
-		last = *s.samples[len(s.samples)-1].Step
-	}
 	traces := s.traces()
+	first, last := s.domain(traces)
 	selected := scopeSignals[s.selected]
 	loss := []render.PlotTrace{
 		{Points: traces[scopeTrain], Color: render.BrightBlue, Marker: '*', Stroke: ':'},
 		{Points: traces[scopeValidation], Color: render.BrightWhite, Marker: 'v'},
 	}
 	signal := []render.PlotTrace{{Points: traces[selected.metric], Color: render.BrightBlue, Marker: '*', Stroke: ':'}}
-	signalLegend := fmt.Sprintf("* %s", scopeReading(traces[selected.metric]))
+	signalLegend := fmt.Sprintf("* %s", s.reading(selected.metric))
 	if selected.metric == scopeGrad && len(traces[scopeClip]) > 0 {
 		signal = append([]render.PlotTrace{{Points: traces[scopeClip], Color: render.Yellow, Marker: '+', Stroke: '-'}}, signal...)
-		signalLegend += "   + Clip " + scopeReading(traces[scopeClip])
+		signalLegend += "   + Clip " + s.reading(scopeClip)
 	}
-	lossLegend := "* Training " + scopeReading(traces[scopeTrain]) + "   v Validation " + scopeReading(traces[scopeValidation])
-	if val := traces[scopeValidation]; len(val) > 0 {
-		lossLegend += fmt.Sprintf(" @%d", val[len(val)-1].Step)
+	lossLegend := "* Training " + s.reading(scopeTrain) + "   v Validation " + s.reading(scopeValidation)
+	if val := s.series[scopeValidation]; val.current != nil {
+		lossLegend += fmt.Sprintf(" @%d", val.step)
 	}
 
 	graphH := min(available, max(8, available/2))
@@ -157,21 +277,14 @@ func (u *UI) scopePlot(f *render.Frame, x, y, w, h int, title, legend string, fi
 	render.DrawPlot(f, x+2, y+2, w-4, h-3, first, last, traces...)
 }
 
-func scopeReading(points []render.PlotPoint) string {
-	if len(points) == 0 {
-		return "--"
-	}
-	return fmt.Sprintf("%.4g", points[len(points)-1].Value)
-}
-
 func scopeHistory(points []render.PlotPoint, width int) string {
 	if width <= 0 {
 		return ""
 	}
 	points = points[max(0, len(points)-24):]
 	var values [24]float64
-	for i, p := range points {
-		values[i] = p.Value
+	for i, point := range points {
+		values[i] = point.Value
 	}
 	return spark(values[:len(points)], width)
 }
@@ -205,48 +318,39 @@ func (u *UI) scopeDetails(f *render.Frame, y, h int, step int64, traces [scopeMe
 		}
 	}
 	convergence := column(0, "CONVERGENCE")
-	convergence("Train loss", scopeReading(traces[scopeTrain]), scopeTrain)
-	convergence("Val loss", scopeReading(traces[scopeValidation]), -1)
-	if train := traces[scopeTrain]; len(train) > 0 {
-		best := train[0].Value
-		for _, p := range train[1:] {
+	convergence("Train loss", u.scope.reading(scopeTrain), scopeTrain)
+	convergence("Val loss", u.scope.reading(scopeValidation), -1)
+	best := math.Inf(1)
+	for _, p := range traces[scopeTrain] {
+		if finite(p.Value) {
 			best = min(best, p.Value)
 		}
+	}
+	if finite(best) {
 		convergence("Window best", fmt.Sprintf("%.4g", best), -1)
 	}
-	convergence("Accuracy %", scopeReading(traces[scopeAccuracy]), -1)
-	convergence("Entropy", scopeReading(traces[scopeEntropy]), -1)
+	convergence("Accuracy %", u.scope.reading(scopeAccuracy), -1)
+	convergence("Entropy", u.scope.reading(scopeEntropy), -1)
 
 	optimization := column(1, "OPTIMIZATION")
-	optimization("Learn rate", scopeReading(traces[scopeLR]), scopeLR)
-	optimization("Grad norm", scopeReading(traces[scopeGrad]), scopeGrad)
-	optimization("Clip limit", scopeReading(traces[scopeClip]), -1)
+	optimization("Learn rate", u.scope.reading(scopeLR), scopeLR)
+	optimization("Grad norm", u.scope.reading(scopeGrad), scopeGrad)
+	optimization("Clip limit", u.scope.reading(scopeClip), -1)
 
 	training := column(2, "TRAINING")
-	training("Tok/s", scopeReading(traces[scopeThroughput]), scopeThroughput)
-	training("Step ms", scopeReading(traces[scopeStepTime]), -1)
-	var total, tokens, target *int64
-	for _, sample := range u.scope.samples {
-		if sample.TotalSteps != nil {
-			total = sample.TotalSteps
-		}
-		if sample.Tokens != nil {
-			tokens = sample.Tokens
-		}
-		if sample.TargetTokens != nil {
-			target = sample.TargetTokens
-		}
-	}
-	if len(u.scope.samples) > 0 {
-		training("Steps", scopeCount(&step)+" / "+scopeCount(total), -1)
+	training("Tok/s", u.scope.reading(scopeThroughput), scopeThroughput)
+	training("Step ms", u.scope.reading(scopeStepTime), -1)
+	total, tokens, target := u.scope.counters[0], u.scope.counters[1], u.scope.counters[2]
+	if u.scope.seen {
+		training("Steps", scopeCount(&step)+" / "+total.reading(), -1)
 	} else {
 		training("Steps", "--", -1)
 	}
-	if total != nil && *total > 0 {
-		training("", progress(float64(step), float64(*total), min(24, f.W-f.W*2/3-5)), -1)
+	if total.current != nil && *total.current > 0 {
+		training("", progress(float64(step), float64(*total.current), min(24, f.W-f.W*2/3-5)), -1)
 	}
-	if tokens != nil || target != nil {
-		training("Tokens", scopeCount(tokens)+" / "+scopeCount(target), -1)
+	if tokens.current != nil || target.current != nil || !finite(tokens.special) || !finite(target.special) {
+		training("Tokens", tokens.reading()+" / "+target.reading(), -1)
 	}
 }
 

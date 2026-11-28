@@ -60,7 +60,7 @@ func (m technicalMetric) total() float64 {
 }
 
 func (m technicalMetric) split() bool {
-	return m.comparable && m.process != nil && m.current != nil &&
+	return m.comparable && finiteReading(m.process) && finiteReading(m.current) &&
 		*m.process >= 0 && *m.process <= *m.current && *m.current <= m.total() && m.total() > 0
 }
 
@@ -90,7 +90,7 @@ func (m technicalMetric) amount(v *float64) string {
 
 func (m technicalMetric) drawBar(f *render.Frame, x, y, w int) {
 	total := m.total()
-	if w < 3 || m.current == nil || total <= 0 {
+	if w < 3 || !finiteReading(m.current) || total <= 0 {
 		return
 	}
 	if !m.split() {
@@ -142,20 +142,20 @@ func (u *UI) Tick(dt time.Duration) bool {
 func (f fanState) speed() float64 {
 	// Scale visual revolutions down to keep the rotor legible.
 	if f.RPM != nil {
-		return clamp(*f.RPM/600, 0, 2)
+		return clamp(number(f.RPM)/600, 0, 2)
 	}
 	return clamp(number(f.Percent)/50, 0, 2)
 }
 
 func value(v *float64, unit string) string {
-	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
+	if v == nil {
 		return "--"
 	}
 	return fmt.Sprintf("%.0f%s", *v, unit)
 }
 func pairGB(a, b *float64) string {
 	format := func(v *float64) string {
-		if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
+		if v == nil {
 			return "--"
 		}
 		return fmt.Sprintf("%.1f", *v)
@@ -307,7 +307,7 @@ func (u *UI) drawMetric(f *render.Frame, x, y, w, h int, m technicalMetric) {
 		f.Text(x, y, w, line, render.White)
 		offset := len(line) + 1
 		if m.history > 0 {
-			f.Text(x+offset, y, w-offset, spark(u.Technical.History[m.history-1], w-offset), render.White)
+			f.Text(x+offset, y, w-offset, technicalSpark(u.Technical.History[m.history-1], w-offset), render.White)
 		} else {
 			m.drawBar(f, x+offset, y, w-offset)
 		}
@@ -316,7 +316,7 @@ func (u *UI) drawMetric(f *render.Frame, x, y, w, h int, m technicalMetric) {
 	f.Text(x, y, w, label, render.BrightBlack)
 	if m.history > 0 {
 		offset := len(label) + 1
-		f.Text(x+offset, y, w-offset, spark(u.Technical.History[m.history-1], w-offset), render.White)
+		f.Text(x+offset, y, w-offset, technicalSpark(u.Technical.History[m.history-1], w-offset), render.White)
 	}
 	if h == 3 && m.total() > 0 && m.history == 0 {
 		m.drawBar(f, x, y+1, w)
@@ -369,13 +369,13 @@ func (u *UI) panel(f *render.Frame, x, y, w, h int, title string, color render.C
 }
 
 func number(v *float64) float64 {
-	if v == nil {
+	if !finiteReading(v) {
 		return 0
 	}
 	return *v
 }
 func progress(current, total float64, width int) string {
-	if width < 2 || total <= 0 {
+	if width < 2 || !finite(current) || !finite(total) || total <= 0 {
 		return ""
 	}
 	inside := width - 2
@@ -393,16 +393,27 @@ func spark(history []float64, width int) string {
 	if len(history) == 0 {
 		return ""
 	}
-	lo, hi := history[0], history[0]
+	lo, hi := math.Inf(1), math.Inf(-1)
 	for _, n := range history {
+		if !finite(n) {
+			continue
+		}
 		lo = math.Min(lo, n)
 		hi = math.Max(hi, n)
 	}
+	scale := 1.0
+	if hi > lo && math.IsInf(hi-lo, 0) {
+		scale = max(math.Abs(lo), math.Abs(hi))
+	}
 	for _, v := range history[start:] {
+		if !finite(v) {
+			b.WriteByte('?')
+			continue
+		}
 		// Clock history uses its own observed range; no fixed frequency ceiling.
 		level := 0.5
 		if hi > lo {
-			level = (v - lo) / (hi - lo)
+			level = (v/scale - lo/scale) / (hi/scale - lo/scale)
 		}
 		idx := int(math.Round(clamp(level, 0, 1) * float64(len(levels)-1)))
 		b.WriteRune(levels[idx])

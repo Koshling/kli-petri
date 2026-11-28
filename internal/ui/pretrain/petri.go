@@ -75,11 +75,7 @@ func (s PetriSample) Validate() error {
 			if len(row) != width {
 				return fmt.Errorf("petri slice must be rectangular")
 			}
-			for _, value := range row {
-				if math.IsNaN(value) || math.IsInf(value, 0) {
-					return fmt.Errorf("petri slice values must be finite")
-				}
-			}
+
 		}
 	}
 	if len(s.Activations) != 0 && len(s.Gradients) != 0 &&
@@ -100,16 +96,18 @@ func (s PetriSample) Validate() error {
 	mass := 0.0
 	for _, candidate := range s.TopK {
 		p := candidate.Probability
-		if len(candidate.Token) > 80 || math.IsNaN(p) || p < 0 || p > 1 {
+		if len(candidate.Token) > 80 || finite(p) && (p < 0 || p > 1) {
 			return fmt.Errorf("petri candidates require tokens of up to 80 bytes and probabilities from 0 to 1")
 		}
-		mass += p
+		if finite(p) {
+			mass += p
+		}
 	}
 	if mass > 1.000001 {
 		return fmt.Errorf("petri top_k probabilities exceed total mass of 1")
 	}
-	if s.Entropy != nil && (math.IsNaN(*s.Entropy) || math.IsInf(*s.Entropy, 0) || *s.Entropy < 0) {
-		return fmt.Errorf("petri entropy must be finite and nonnegative")
+	if s.Entropy != nil && finite(*s.Entropy) && *s.Entropy < 0 {
+		return fmt.Errorf("finite petri entropy must be nonnegative")
 	}
 	return nil
 }
@@ -130,6 +128,8 @@ func targetOf(s *PetriSample) petriTarget {
 
 type petriState struct {
 	current, target, queued *PetriSample
+	latest                  *PetriSample // Measurement state; aliases one of the camera snapshots.
+	lastPacketTime          int64
 	from, lastRouteStart    petriTarget
 	elapsed, duration       time.Duration
 	transitionDuration      time.Duration
@@ -141,6 +141,17 @@ type petriState struct {
 
 func (u *UI) SetPetriTransitionDuration(duration time.Duration) {
 	u.petri.transitionDuration = duration
+}
+
+func (u *UI) ObservePetriPacket(sample PetriSample, packet *Packet, historical bool) bool {
+	if packet != nil {
+		if packet.Time < u.petri.lastPacketTime {
+			return false
+		}
+		u.petri.lastPacketTime = packet.Time
+	}
+	u.observePetri(sample, !historical && u.Tab == 0)
+	return true
 }
 
 func (u *UI) ObservePetri(sample PetriSample) {
@@ -156,8 +167,13 @@ func (u *UI) observePetri(sample PetriSample, animate bool) {
 	s.synthetic = s.synthetic || sample.Synthetic
 	sample.TopK = slices.Clone(sample.TopK)
 	sort.SliceStable(sample.TopK, func(i, j int) bool {
-		return sample.TopK[i].Probability > sample.TopK[j].Probability
+		a, b := sample.TopK[i].Probability, sample.TopK[j].Probability
+		if finite(a) != finite(b) {
+			return finite(a)
+		}
+		return finite(a) && a > b
 	})
+	s.latest = &sample
 	if !animate {
 		s.finishTransition()
 		s.signalElapsed = 0
@@ -351,21 +367,36 @@ func (u *UI) petriHeat(f *render.Frame, a petriArea, s *PetriSample, gradient bo
 		f.Text(a.x+2, a.y+1, w, "NO SAMPLES", render.BrightBlack)
 		return
 	}
-	peak := 0.0
-	for _, row := range matrix {
-		for _, v := range row {
-			peak = max(peak, math.Abs(v))
-		}
+	peak, hasFinite, hasSpecial := matrixPeak(matrix)
+	reading := "--"
+	if hasFinite {
+		reading = fmt.Sprintf("%.3g", peak)
 	}
-	legend := fmt.Sprintf("+green -gray  peak %.3g", peak)
+	legend := "+green -gray  peak " + reading
 	if gradient {
-		legend = fmt.Sprintf("magnitude   peak %.3g", peak)
+		legend = "magnitude   peak " + reading
 	}
-	if len(legend) > w {
-		legend = fmt.Sprintf("peak %.3g", peak)
+	if hasSpecial {
+		legend = "peak " + reading + "  ? nonfinite"
+	} else if len(legend) > w {
+		legend = "peak " + reading
 	}
 	f.Text(a.x+2, a.y+1, w, legend, render.BrightBlack)
 	drawPetriField(f, petriArea{a.x + 2, a.y + 2, w, h}, matrix, peak, gradient)
+}
+
+func matrixPeak(matrix [][]float64) (peak float64, hasFinite, hasSpecial bool) {
+	for _, row := range matrix {
+		for _, v := range row {
+			if finite(v) {
+				hasFinite = true
+				peak = max(peak, math.Abs(v))
+			} else {
+				hasSpecial = true
+			}
+		}
+	}
+	return
 }
 
 // Each screen cell shows the largest absolute sample in its rectangular bin.
@@ -380,12 +411,21 @@ func drawPetriField(f *render.Frame, a petriArea, matrix [][]float64, peak float
 		for x := 0; x < a.w; x++ {
 			x0, x1 := x*cols/a.w, (x+1)*cols/a.w
 			v := 0.0
+			special := false
 			for _, row := range matrix[y0:max(y0+1, y1)] {
 				for _, v1 := range row[x0:max(x0+1, x1)] {
+					if !finite(v1) {
+						special = true
+						continue
+					}
 					if math.Abs(v1) > math.Abs(v) {
 						v = v1
 					}
 				}
+			}
+			if special {
+				f.Put(a.x+x, a.y+y, render.Cell{Rune: '?', FG: render.BrightYellow})
+				continue
 			}
 			level := 0
 			if peak > 0 {
@@ -423,7 +463,9 @@ func (u *UI) petriPrediction(f *render.Frame, a petriArea, s *PetriSample) {
 	}
 	mass := 0.0
 	for _, candidate := range s.TopK {
-		mass += candidate.Probability
+		if finite(candidate.Probability) {
+			mass += candidate.Probability
+		}
 	}
 	if a.h >= 5 {
 		legend := fmt.Sprintf("Top-%d mass %.1f%%", len(s.TopK), mass*100)
@@ -439,6 +481,9 @@ func (u *UI) petriPrediction(f *render.Frame, a petriArea, s *PetriSample) {
 	visible := min(len(s.TopK), a.y+a.h-1-y)
 	for i, candidate := range s.TopK[:visible] {
 		reading := fmt.Sprintf("%6.1f%%", 100*candidate.Probability)
+		if !finite(candidate.Probability) {
+			reading = fmt.Sprintf("%7g", candidate.Probability)
+		}
 		labelW := max(0, w-len(reading))
 		if w >= 23 {
 			labelW = min(20, labelW-9)

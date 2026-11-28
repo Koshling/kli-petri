@@ -15,7 +15,7 @@ import (
 	"github.com/Koshling/kli-petri/internal/ui/pretrain"
 )
 
-// ReadSource decodes provisional screen records from JSON or JSONL.
+// ReadSource reads a JSONL journal or a single legacy JSON object.
 func ReadSource(ctx context.Context, path string, events chan<- Event) {
 	ReadSourcePaced(ctx, path, events, 0)
 }
@@ -30,63 +30,64 @@ func ReadSourcePaced(ctx context.Context, path string, events chan<- Event, inte
 	}
 	defer f.Close()
 	if strings.EqualFold(filepath.Ext(path), ".jsonl") {
-		s := bufio.NewScanner(f)
-		s.Buffer(make([]byte, 64*1024), 1024*1024)
-		sent := false
-		for line := 1; s.Scan(); line++ {
-			b := bytes.TrimSpace(s.Bytes())
-			if len(b) == 0 {
+		reader := bufio.NewReaderSize(f, 64*1024)
+		var dec journalDecoder
+		var line []byte
+		var lineNo int64
+		oversized, sent := false, false
+		for ctx.Err() == nil {
+			part, readErr := reader.ReadSlice('\n')
+			line, oversized = appendJournalPart(line, part, oversized)
+			if readErr == bufio.ErrBufferFull {
 				continue
 			}
-			if !validObject(b) {
-				send(ctx, events, Event{Err: fmt.Errorf("invalid JSON object at line %d", line)})
+			if readErr != nil && readErr != io.EOF {
+				send(ctx, events, Event{Err: readErr})
 				return
 			}
-			e, err := decodeRecord(b)
-			if err != nil {
-				send(ctx, events, Event{Err: fmt.Errorf("line %d: %w", line, err)})
-				return
-			}
-			if sent && interval > 0 {
-				timer := time.NewTimer(interval)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
+			lineNo++
+			e := journalEvent(&dec, line, oversized, lineNo)
+			line, oversized = line[:0], false
+			if e.Data || e.Warning != nil || e.Err != nil {
+				paced := e.Data && (e.Lifecycle == nil || e.Lifecycle.Kind != "start")
+				if paced && sent && interval > 0 {
+					timer := time.NewTimer(interval)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
 				}
+				if !send(ctx, events, e) || e.Err != nil {
+					return
+				}
+				sent = sent || paced
 			}
-			if !send(ctx, events, e) {
+			if readErr == io.EOF {
 				return
 			}
-			sent = true
-		}
-		if err := s.Err(); err != nil {
-			send(ctx, events, Event{Err: err})
 		}
 		return
 	}
-	dec := json.NewDecoder(io.LimitReader(f, 1024*1024+1))
-	var raw json.RawMessage
-	if err := dec.Decode(&raw); err != nil {
-		send(ctx, events, Event{Err: err})
-		return
-	}
-	if !validObject(raw) {
-		send(ctx, events, Event{Err: fmt.Errorf("expected JSON object")})
-		return
-	}
-	var extra json.RawMessage
-	if err := dec.Decode(&extra); err != io.EOF {
-		send(ctx, events, Event{Err: fmt.Errorf("expected one JSON object")})
-		return
-	}
-	e, err := decodeRecord(raw)
+	raw, err := io.ReadAll(io.LimitReader(f, maxJournalLine+1))
 	if err != nil {
 		send(ctx, events, Event{Err: err})
 		return
 	}
-	send(ctx, events, e)
+	if len(raw) > maxJournalLine {
+		send(ctx, events, Event{Err: fmt.Errorf("JSON object exceeds %d bytes", maxJournalLine)})
+		return
+	}
+	var dec journalDecoder
+	e, err := dec.decode(raw)
+	if err != nil {
+		send(ctx, events, Event{Err: err})
+		return
+	}
+	if e.Data {
+		send(ctx, events, e)
+	}
 }
 
 func decodeRecord(b []byte) (Event, error) {
@@ -161,11 +162,6 @@ func decodeRecord(b []byte) (Event, error) {
 	}
 	e.Technical = &sample
 	return e, nil
-}
-
-func validObject(b []byte) bool {
-	b = bytes.TrimSpace(b)
-	return len(b) > 0 && b[0] == '{' && json.Valid(b)
 }
 
 func send(ctx context.Context, ch chan<- Event, e Event) bool {

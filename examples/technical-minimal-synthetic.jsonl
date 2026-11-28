@@ -1,1 +1,2 @@
-{"type":"technical","technical":{"status":"SYNTHETIC","gpu_compute_pct":0,"cpu_temp_c":41}}
+{"type":"start","version":1,"run_id":"technical-minimal-synthetic","started_at":"2026-11-28T00:46:00Z","mode":"pretrain","t":0}
+{"type":"technical","t":100,"data":{"status":"SYNTHETIC","gpu_compute_pct":0,"cpu_temp_c":41}}

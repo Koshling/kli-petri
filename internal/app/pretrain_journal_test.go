@@ -25,6 +25,9 @@ func TestPetriAttentionFixture(t *testing.T) {
 	defer cancel()
 	events := make(chan Event)
 	go ReadSource(ctx, filepath.Join("..", "..", "examples", "petri-attention-synthetic.jsonl"), events)
+	if start := nextJournalEvent(t, ctx, events); start.Lifecycle == nil || start.Lifecycle.Kind != "start" {
+		t.Fatal("missing v1 start")
+	}
 	wantAttention := []bool{true, false, true}
 	for _, want := range wantAttention {
 		e := nextJournalEvent(t, ctx, events)
@@ -98,8 +101,8 @@ func TestPretrainJournalRestoreAndLiveGroups(t *testing.T) {
 		t.Fatalf("unexpected data during idle gap: %+v", e)
 	case <-time.After(2 * followInterval):
 	}
-	appendJournal(t, path, `{"type":"asciiloscope","asciiloscope":{"step":7100,"training_loss":1.3,"synthetic":true}}
-{"type":"text_wall","text_wall":{"step":7200,"kind":"fixed","continuation":"Synthetic live result.","generation":{"seed":0,"top_p":0.95},"synthetic":true}}
+	appendJournal(t, path, `{"type":"asciiloscope","t":8100,"step":7100,"data":{"training_loss":1.3,"synthetic":true}}
+{"type":"text_wall","t":8200,"step":7200,"data":{"kind":"fixed","continuation":"Synthetic live result.","generation":{"seed":0,"top_p":0.95},"synthetic":true}}
 `)
 	for _, expected := range []string{"scope", "wall"} {
 		e := nextJournalEvent(t, ctx, journal)

@@ -1,0 +1,16 @@
+{"type":"start","version":1,"run_id":"synthetic-v1-lifecycle","started_at":"2026-11-28T00:46:00Z","mode":"pretrain","t":0}
+{"type":"overview","t":0,"data":{"name":"SYNTHETIC V1 LIFECYCLE","layers":2,"stage":"Synthetic pretrain","synthetic":true}}
+{"type":"asciiloscope","t":1000,"step":1,"data":{"training_loss":3.2,"validation_loss":3.4,"total_steps":4,"processed_tokens":2048,"target_tokens":8192,"synthetic":true}}
+{"type":"technical","t":1000,"data":{"status":"SYNTHETIC","gpu_temp_c":70,"gpu_compute_pct":92,"gpu_energy_wh":0.1}}
+{"type":"petri","t":1100,"step":1,"data":{"model":"SYNTHETIC MODEL","layers":2,"focus":{"layer":0,"module":"attention"},"activations":[[0.25,-0.5]],"gradients":[[0.00012,-0.0034]],"top_k":[{"token":" a","probability":0.6}],"entropy":1.2,"synthetic":true}}
+{"type":"text_wall","t":1200,"step":1,"data":{"kind":"fixed","prompt":"Describe a lunar garden.","continuation":"Synthetic initial result.","generation":{"seed":0,"temperature":0.8,"top_p":0.95},"synthetic":true}}
+{"type":"technical","t":1500,"data":{"gpu_compute_pct":0,"gpu_temp_c":null}}
+{"type":"asciiloscope","t":2000,"step":2,"data":{"training_loss":2.9,"processed_tokens":4096}}
+{"type":"asciiloscope","t":1250,"step":1,"data":{"gradient_norm":0.8}}
+{"type":"end","t":2000,"step":2,"status":"stopped"}
+{"type":"resume","t":2000,"step":2}
+{"type":"technical","t":2550,"data":{"gpu_temp_c":71,"gpu_energy_wh":0.25,"system_energy_wh":0.4}}
+{"type":"asciiloscope","t":3000,"step":3,"data":{"training_loss":"NaN","gradient_norm":"+Inf","learning_rate":0.0003,"processed_tokens":6144}}
+{"type":"petri","t":3020,"step":3,"data":{"model":"SYNTHETIC MODEL","layers":2,"focus":{"layer":1,"module":"attention"},"activations":[[0.4,"-Inf"]],"gradients":[[0.00024,0]],"attention":{"head":0,"batch_index":0,"query_positions":[1],"key_positions":[0,1],"weights":[[0.4,0.6]]},"synthetic":true}}
+{"type":"asciiloscope","t":4000,"step":4,"data":{"training_loss":2.3,"processed_tokens":8192}}
+{"type":"end","t":4050,"step":4,"status":"completed"}
