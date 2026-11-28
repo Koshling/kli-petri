@@ -11,9 +11,9 @@ type overviewPoint struct{ x, y float64 }
 const overviewParticles = 144
 
 func (u *UI) drawOverviewArt(f *render.Frame, a petriArea, done, target *int64) {
-	title := "DEVELOPMENT / INTERPRETATION"
-	if a.w < 33 {
-		title = "INTERPRETATION"
+	title := "ARTISTIC INTERPRETATION"
+	if a.w < 28 {
+		title = "ART INTERPRETATION"
 	}
 	u.panel(f, a.x, a.y, a.w, a.h, title, render.White)
 	if a.w < 5 || a.h < 4 {

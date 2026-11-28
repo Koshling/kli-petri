@@ -9,101 +9,142 @@ import (
 	"github.com/Koshling/kli-petri/internal/render"
 )
 
-// TechnicalSample is a provisional JSONL display record, not a telemetry contract.
-// Missing values remain unknown. Units are part of the field names.
-type TechnicalSample struct {
-	GPUComputePct       *float64  `json:"gpu_compute_pct"`
-	MemoryControllerPct *float64  `json:"memory_controller_pct"`
-	VRAMUsedGB          *float64  `json:"vram_used_gb"`
-	VRAMTotalGB         *float64  `json:"vram_total_gb"`
-	CoreClockMHz        *float64  `json:"core_clock_mhz"`
-	MemoryClockMHz      *float64  `json:"memory_clock_mhz"`
-	PowerW              *float64  `json:"power_w"`
-	PowerLimitW         *float64  `json:"power_limit_w"`
-	CPUPercent          *float64  `json:"cpu_pct"`
-	CPUCoresPct         []float64 `json:"cpu_cores_pct"`
-	RAMUsedGB           *float64  `json:"ram_used_gb"`
-	RAMTotalGB          *float64  `json:"ram_total_gb"`
-	EnergyWh            *float64  `json:"energy_wh"`
-	GPUEnergyWh         *float64  `json:"gpu_energy_wh"`
-	GPUTempC            *float64  `json:"gpu_temp_c"`
-	FanRPM              *float64  `json:"fan_rpm"`
-	FanPct              *float64  `json:"fan_pct"`
-	Fan2RPM             *float64  `json:"fan2_rpm"`
-	Fan2Pct             *float64  `json:"fan2_pct"`
-	HotspotC            *float64  `json:"hotspot_c"`
-	VRAMTempC           *float64  `json:"vram_temp_c"`
-	Status              string    `json:"status"`
+const (
+	gpuGroup = iota
+	otherGroup
+)
+
+const logicalCoresKnown = uint32(1) << 31
+
+type technicalMetric struct {
+	label, short, unit      string
+	current, limit, process *float64
+	capacity                float64
+	comparable              bool
+	history                 int // 1-based index; zero means no history
 }
 
-type TechnicalState struct {
-	Seen      bool
-	Latest    TechnicalSample
-	History   [7][]float64
-	FanPhase  float64
-	Fan2Phase float64
-	stats     [3]resourceStats
-	gpuEnergy *float64
+func (s TechnicalSample) metrics() [2][]technicalMetric {
+	return [2][]technicalMetric{
+		{
+			{label: "GPU COMPUTE", short: "GPU", unit: "%", current: s.GPUComputePct, capacity: 100},
+			{label: "MEM CONTROLLER", short: "Mem ctrl", unit: "%", current: s.MemoryControllerPct, capacity: 100},
+			{label: "VRAM", unit: "GB", current: s.VRAMUsedGB, limit: s.VRAMTotalGB, process: s.TrainingVRAMGB, comparable: s.VRAMComparable},
+			{label: "GPU POWER", short: "GPU power", unit: "W", current: s.PowerW, limit: s.PowerLimitW},
+			{label: "CORE CLOCK", short: "Core clock", unit: "MHz", current: s.CoreClockMHz, history: 3},
+			{label: "MEM CLOCK", short: "Mem clock", unit: "MHz", current: s.MemoryClockMHz, history: 4},
+			{label: "POWER HISTORY", short: "Power hist", unit: "W", current: s.PowerW, history: 5},
+			{label: "PCIE RX", short: "PCIe RX", unit: "MB/s", current: s.PCIeRXMBps},
+			{label: "PCIE TX", short: "PCIe TX", unit: "MB/s", current: s.PCIeTXMBps},
+			{label: "SHARED GPU MEMORY", short: "Shared GPU", unit: "GB", current: s.SharedGPUUsedGB, limit: s.SharedGPUTotalGB},
+			{label: "GPU ENERGY", short: "GPU energy", unit: "Wh", current: s.GPUEnergyWh},
+		},
+		{
+			{label: "CPU TOTAL", short: "CPU", unit: "%", current: s.CPUPercent, capacity: 100, process: s.TrainingCPUPct, comparable: s.CPUComparable},
+			{label: "RAM", unit: "GB", current: s.RAMUsedGB, limit: s.RAMTotalGB, process: s.TrainingRAMGB, comparable: s.RAMComparable},
+			{label: "CPU HISTORY", short: "CPU hist", unit: "%", current: s.CPUPercent, history: 6},
+			{label: "RAM HISTORY", short: "RAM hist", unit: "GB", current: s.RAMUsedGB, history: 7},
+			{label: "CPU CLOCK", short: "CPU clock", unit: "MHz", current: s.CPUClockMHz},
+			{label: "CPU POWER", short: "CPU power", unit: "W", current: s.CPUPowerW},
+			{label: "SYSTEM ENERGY", short: "System energy", unit: "Wh", current: s.SystemEnergyWh},
+			{label: "LEGACY ENERGY", short: "Energy (legacy)", unit: "Wh", current: s.EnergyWh},
+		},
+	}
 }
 
-type resourceStats struct {
-	count      uint64
-	mean, peak float64
+func (m technicalMetric) total() float64 {
+	if m.capacity > 0 {
+		return m.capacity
+	}
+	return number(m.limit)
 }
 
-func (s *resourceStats) observe(v *float64) {
-	if v == nil || *v < 0 || math.IsNaN(*v) || math.IsInf(*v, 0) {
+func (m technicalMetric) split() bool {
+	return m.comparable && m.process != nil && m.current != nil &&
+		*m.process >= 0 && *m.process <= *m.current && *m.current <= m.total() && m.total() > 0
+}
+
+func (m technicalMetric) reading() string {
+	reading := m.amount(m.current)
+	switch {
+	case m.limit != nil && m.unit == "GB":
+		reading = pairGB(m.current, m.limit)
+	case m.limit != nil:
+		reading += "/" + m.amount(m.limit)
+	}
+	if m.process != nil {
+		reading += " T:" + m.amount(m.process)
+	}
+	return reading
+}
+
+func (m technicalMetric) amount(v *float64) string {
+	if m.unit == "GB" && v != nil {
+		return fmt.Sprintf("%.1f GB", *v)
+	}
+	if m.unit == "%" {
+		return value(v, "%")
+	}
+	return value(v, " "+m.unit)
+}
+
+func (m technicalMetric) drawBar(f *render.Frame, x, y, w int) {
+	total := m.total()
+	if w < 3 || m.current == nil || total <= 0 {
 		return
 	}
-	s.count++
-	s.mean += (*v - s.mean) / float64(s.count)
-	s.peak = max(s.peak, *v)
-}
-
-func (u *UI) Observe(s TechnicalSample) {
-	t := &u.Technical
-	t.Seen = true
-	t.Latest = s
-	if s.GPUEnergyWh != nil && *s.GPUEnergyWh >= 0 && !math.IsInf(*s.GPUEnergyWh, 0) {
-		t.gpuEnergy = s.GPUEnergyWh
+	if !m.split() {
+		f.Text(x, y, w, progress(*m.current, total, w), render.White)
+		return
 	}
-	for i, v := range []*float64{s.GPUComputePct, s.CPUPercent, s.PowerW} {
-		t.stats[i].observe(v)
-	}
-	for i, v := range []*float64{s.GPUComputePct, s.MemoryControllerPct, s.CoreClockMHz, s.MemoryClockMHz, s.PowerW, s.CPUPercent, s.RAMUsedGB} {
-		if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
-			continue
-		}
-		if len(t.History[i]) == 24 {
-			copy(t.History[i], t.History[i][1:])
-			t.History[i] = t.History[i][:23]
-		}
-		t.History[i] = append(t.History[i], *v)
-	}
+	inside := w - 2
+	training := int(math.Round(*m.process / total * float64(inside)))
+	used := int(math.Round(*m.current / total * float64(inside)))
+	f.Text(x, y, 1, "[", render.White)
+	f.HLine(x+1, y, training, render.Cell{Rune: '#', FG: render.BrightWhite})
+	f.HLine(x+1+training, y, used-training, render.Cell{Rune: '=', FG: render.White})
+	f.HLine(x+1+used, y, inside-used, render.Cell{Rune: '.', FG: render.BrightBlack})
+	f.Text(x+w-1, y, 1, "]", render.White)
 }
 
 func (u *UI) Animating() bool {
 	if u.Tab == 0 {
-		return u.petri.target != nil
+		return u.petri.target != nil || u.petri.signalVisible
 	}
-	s := u.Technical.Latest
-	return u.Tab == 2 && u.Technical.Seen && (number(s.FanRPM) > 0 || number(s.Fan2RPM) > 0)
+	if u.Tab == 2 {
+		t := &u.Technical
+		for _, fan := range t.fans[:min(t.visibleFans, len(t.fans))] {
+			if fan.speed() > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
-func (u *UI) Tick(dt time.Duration) {
+
+func (u *UI) Tick(dt time.Duration) bool {
 	if u.Tab == 0 {
-		u.petri.advance(dt)
-		return
+		return u.petri.tick(dt)
 	}
-	if !u.Animating() {
-		return
+	changed := false
+	if u.Tab == 2 {
+		t := &u.Technical
+		for i := range t.fans[:min(t.visibleFans, len(t.fans))] {
+			fan := &t.fans[i]
+			before := fan.rotorFrame()
+			fan.phase = math.Mod(fan.phase+fan.speed()*dt.Seconds(), 1)
+			changed = changed || before != fan.rotorFrame()
+		}
 	}
-	// Visual revolutions are scaled down to remain legible at 30 FPS.
-	t := &u.Technical
-	advance := func(phase float64, rpm *float64) float64 {
-		return math.Mod(phase+clamp(number(rpm)/600, 0, 2)*dt.Seconds(), 1)
+	return changed
+}
+
+func (f fanState) speed() float64 {
+	// Scale visual revolutions down to keep the rotor legible.
+	if f.RPM != nil {
+		return clamp(*f.RPM/600, 0, 2)
 	}
-	t.FanPhase = advance(t.FanPhase, t.Latest.FanRPM)
-	t.Fan2Phase = advance(t.Fan2Phase, t.Latest.Fan2RPM)
+	return clamp(number(f.Percent)/50, 0, 2)
 }
 
 func value(v *float64, unit string) string {
@@ -112,7 +153,6 @@ func value(v *float64, unit string) string {
 	}
 	return fmt.Sprintf("%.0f%s", *v, unit)
 }
-func pair(a, b *float64, unit string) string { return value(a, unit) + " / " + value(b, unit) }
 func pairGB(a, b *float64) string {
 	format := func(v *float64) string {
 		if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
@@ -126,85 +166,179 @@ func pairGB(a, b *float64) string {
 func (u *UI) drawTechnical(f *render.Frame) {
 	const top = 4
 	avail := f.H - top
-	if avail < 1 {
+	t := &u.Technical
+	t.visibleFans = 0
+	if avail < 3 || f.W < 12 {
 		return
 	}
-	sharedH := min(15, max(11, avail/3))
-	if avail < 17 {
-		sharedH = avail / 2
+	var groups [2][]technicalMetric
+	var upper [2]int
+	split := false
+	for group, metrics := range t.Latest.metrics() {
+		for i, m := range metrics {
+			if t.known[group]&(1<<i) != 0 {
+				groups[group] = append(groups[group], m)
+				if i < 4 {
+					upper[group]++
+				}
+				split = split || m.split()
+			}
+		}
 	}
+	if split {
+		f.Text(2, 3, f.W-4, "# Training  = Other usage  . Free   T: training reading", render.White)
+	} else if t.Latest.TrainingCPUPct != nil || t.Latest.TrainingRAMGB != nil || t.Latest.TrainingVRAMGB != nil {
+		f.Text(2, 3, f.W-4, "T: training reading", render.White)
+	}
+
+	wide := f.W >= 120 && avail >= 30
+	metricRows := len(groups[otherGroup])
+	if t.known[otherGroup]&logicalCoresKnown != 0 {
+		metricRows += 2
+	}
+	shared := t.planShared(sharedKey{f.W, avail, len(t.fans), len(t.temps),
+		max(len(groups[gpuGroup]), metricRows), wide, t.hasStatus()})
+	sharedX, sharedW, sharedH := shared.x, shared.w, shared.h
 	sharedY := f.H - sharedH
-	leftW := f.W / 2
-	sharedW := f.W - 2*(f.W*9/40)
-	sharedX := (f.W - sharedW) / 2
-	s := u.Technical.Latest
+	mid := f.W / 2
+	u.panel(f, 0, top, mid+1, sharedY-top, "GPU", render.White)
+	u.panel(f, mid, top, f.W-mid, sharedY-top, "Other", render.White)
+	showCores := t.known[otherGroup]&logicalCoresKnown != 0
+	for side, metrics := range groups {
+		x, w := 2, mid-3
+		if side == otherGroup {
+			x, w = mid+2, f.W-mid-3
+		}
+		if wide {
+			mainCount := upper[side]
+			sideX, sideW := 2, sharedX-3
+			if side == otherGroup {
+				sideX = sharedX + sharedW + 1
+				sideW = f.W - sideX - 2
+			}
+			sideY := sharedY + 1
+			bottom := f.H - 1
+			if sharedH == 0 || len(metrics[mainCount:]) > bottom-sideY-2 {
+				sideX, sideW = x, w
+				sideY, bottom = top+min(14, (sharedY-top)/2), sharedY-1
+				u.drawMetricGrid(f, x, top+2, w, sideY-top-2, metrics[:mainCount], 2)
+			} else {
+				u.drawMetricGrid(f, x, top+2, w, sharedY-top-3, metrics[:mainCount], 2)
+				borderX := 0
+				if side == otherGroup {
+					borderX = f.W - 1
+				}
+				f.VLine(borderX, sharedY, sharedH-1, render.Cell{Rune: '|', FG: render.BrightBlack})
+				f.HLine(sideX-1, bottom, sideW+2, render.Cell{Rune: '-', FG: render.BrightBlack})
+			}
+			u.drawMetricSide(f, sideX, sideY, sideW, bottom, metrics[mainCount:], side == otherGroup && showCores)
+		} else {
+			cores := side == otherGroup && showCores
+			bottom := sharedY - 1
+			metricBottom := bottom
+			if cores {
+				metricBottom -= 2
+			}
+			u.drawMetricGrid(f, x, top+1, w, metricBottom-top-1, metrics, 1)
+			if cores && metricBottom > top {
+				coreY := min(metricBottom, top+1+len(metrics)*3)
+				drawLogicalCores(f, x, coreY, w, bottom, t.Latest.CPUCoresPct)
+			}
+		}
+	}
+	if sharedH != 0 {
+		u.drawShared(f, sharedY, shared)
+	}
+}
 
-	if f.W < 64 || avail < 17 {
-		u.panel(f, 0, top, leftW, sharedY-top, "GPU", render.White)
-		u.panel(f, leftW, top, f.W-leftW, sharedY-top, "Other", render.White)
-		gpu := []string{"Compute " + value(s.GPUComputePct, "%"), "Mem ctrl " + value(s.MemoryControllerPct, "%"), "VRAM " + pairGB(s.VRAMUsedGB, s.VRAMTotalGB), "Power " + pair(s.PowerW, s.PowerLimitW, " W"), "Core " + value(s.CoreClockMHz, " MHz"), "Memory " + value(s.MemoryClockMHz, " MHz")}
-		other := []string{"CPU " + value(s.CPUPercent, "%"), "RAM " + pairGB(s.RAMUsedGB, s.RAMTotalGB), "Energy " + value(s.EnergyWh, " Wh"), "Cores " + cores(s.CPUCoresPct)}
-		for i, line := range gpu {
-			if top+1+i >= sharedY-1 {
-				break
-			}
-			f.Text(2, top+1+i, leftW-4, line, render.White)
-		}
-		for i, line := range other {
-			if top+1+i >= sharedY-1 {
-				break
-			}
-			f.Text(leftW+2, top+1+i, f.W-leftW-4, line, render.White)
-		}
-		u.drawShared(f, 0, sharedY, f.W, sharedH)
+func (u *UI) drawMetricGrid(f *render.Frame, x, y, w, h int, metrics []technicalMetric, cols int) {
+	if len(metrics) == 0 || h <= 0 || w < 1 {
 		return
 	}
-
-	horizontal := render.Cell{Rune: '-', FG: render.BrightBlack}
-	vertical := render.Cell{Rune: '|', FG: render.BrightBlack}
-	f.HLine(0, top, f.W, horizontal)
-	f.HLine(0, f.H-1, f.W, horizontal)
-	f.VLine(0, top+1, avail-2, vertical)
-	f.VLine(f.W-1, top+1, avail-2, vertical)
-	f.VLine(leftW, top+1, sharedY-top-1, vertical)
-	f.Text(2, top, leftW-3, " GPU ", render.White)
-	f.Text(leftW+2, top, f.W-leftW-3, " Other ", render.White)
-
-	cardH := 3
-	row := top + 2
-	if sharedY-top < 8 {
-		cardH = 2
-		row = top + 1
+	cols = min(len(metrics), cols)
+	rows := (len(metrics) + cols - 1) / cols
+	stride := min(6, max(1, h/rows))
+	height := min(3, stride)
+	count := min(len(metrics), (h/stride)*cols)
+	if count < len(metrics) && h > 1 {
+		count = min(count, (h-1)*cols)
 	}
-	gpuMid, otherMid := leftW/2, leftW+(f.W-leftW)/2
-	u.card(f, 2, row, gpuMid-3, cardH, "GPU COMPUTE", s.GPUComputePct, 100, value(s.GPUComputePct, "%"), -1)
-	u.card(f, gpuMid+1, row, leftW-gpuMid-2, cardH, "MEM CONTROLLER", s.MemoryControllerPct, 100, value(s.MemoryControllerPct, "%"), -1)
-	u.card(f, leftW+2, row, otherMid-leftW-3, cardH, "CPU TOTAL", s.CPUPercent, 100, value(s.CPUPercent, "%"), -1)
-	u.card(f, otherMid+1, row, f.W-otherMid-3, cardH, "RAM", s.RAMUsedGB, number(s.RAMTotalGB), pairGB(s.RAMUsedGB, s.RAMTotalGB), -1)
-	secondRow := row + cardH
-	if cardH == 3 {
-		secondRow = max(secondRow, top+(sharedY-top)/2)
+	for i, m := range metrics[:count] {
+		start := i % cols * w / cols
+		end := (i%cols + 1) * w / cols
+		u.drawMetric(f, x+start, y+i/cols*stride, end-start-1, height, m)
 	}
-	u.card(f, 2, secondRow, gpuMid-3, cardH, "VRAM", s.VRAMUsedGB, number(s.VRAMTotalGB), pairGB(s.VRAMUsedGB, s.VRAMTotalGB), -1)
-	u.card(f, gpuMid+1, secondRow, leftW-gpuMid-2, cardH, "POWER", s.PowerW, number(s.PowerLimitW), pair(s.PowerW, s.PowerLimitW, " W"), -1)
-	u.card(f, leftW+2, secondRow, otherMid-leftW-3, cardH, "CPU HISTORY", nil, 0, value(s.CPUPercent, "%"), 5)
-	u.card(f, otherMid+1, secondRow, f.W-otherMid-3, cardH, "RAM HISTORY", nil, 0, value(s.RAMUsedGB, " GB"), 6)
+	if count < len(metrics) && h > 1 {
+		f.Text(x, y+h-1, w, fmt.Sprintf("+%d readings", len(metrics)-count), render.BrightBlack)
+	}
+}
 
-	u.drawShared(f, sharedX, sharedY, sharedW, sharedH)
-	sideX := sharedX + sharedW + 2
-	leftSideW, rightSideW := sharedX-3, f.W-sideX-1
-	lowerTop := sharedY + 1
-	u.card(f, 2, lowerTop, leftSideW, 2, "CORE CLOCK", nil, 0, value(s.CoreClockMHz, " MHz"), 2)
-	u.card(f, 2, lowerTop+3, leftSideW, 2, "MEM CLOCK", nil, 0, value(s.MemoryClockMHz, " MHz"), 3)
-	u.card(f, 2, lowerTop+6, leftSideW, 2, "POWER HISTORY", nil, 0, value(s.PowerW, " W"), 4)
-	u.card(f, sideX, lowerTop, rightSideW, 2, "ENERGY SPENT", nil, 0, value(s.EnergyWh, " Wh"), -1)
-	drawLogicalCores(f, sideX, lowerTop+3, rightSideW, f.H-1, s.CPUCoresPct)
+func (u *UI) drawMetricSide(f *render.Frame, x, y, w, bottom int, metrics []technicalMetric, cores bool) {
+	room := max(0, bottom-y)
+	if cores {
+		room = max(0, room-2)
+	}
+	if len(metrics) > room {
+		u.drawMetricGrid(f, x, y, w, room, metrics, 1)
+		y += room
+	} else if len(metrics) > 0 {
+		stride := min(3, room/len(metrics))
+		for _, m := range metrics {
+			u.drawMetric(f, x, y, w, min(stride, 2), m)
+			y += stride
+		}
+	}
+	if cores && y < bottom {
+		drawLogicalCores(f, x, y, w, bottom, u.Technical.Latest.CPUCoresPct)
+	}
+}
+
+func (u *UI) drawMetric(f *render.Frame, x, y, w, h int, m technicalMetric) {
+	if w < 1 {
+		return
+	}
+	reading := m.reading()
+	label := m.label
+	if h == 1 {
+		if m.short != "" {
+			label = m.short
+		}
+		line := label + " " + reading
+		f.Text(x, y, w, line, render.White)
+		offset := len(line) + 1
+		if m.history > 0 {
+			f.Text(x+offset, y, w-offset, spark(u.Technical.History[m.history-1], w-offset), render.White)
+		} else {
+			m.drawBar(f, x+offset, y, w-offset)
+		}
+		return
+	}
+	f.Text(x, y, w, label, render.BrightBlack)
+	if m.history > 0 {
+		offset := len(label) + 1
+		f.Text(x+offset, y, w-offset, spark(u.Technical.History[m.history-1], w-offset), render.White)
+	}
+	if h == 3 && m.total() > 0 && m.history == 0 {
+		m.drawBar(f, x, y+1, w)
+		f.Text(x, y+2, w, reading, render.White)
+	} else {
+		f.Text(x, y+1, w, reading, render.White)
+		if m.history == 0 {
+			offset := len(reading) + 1
+			m.drawBar(f, x+offset, y+1, w-offset)
+		}
+	}
 }
 
 func drawLogicalCores(f *render.Frame, x, y, w, bottom int, samples []float64) {
+	if y >= bottom {
+		return
+	}
 	f.Text(x, y, w, "LOGICAL CORES", render.BrightBlack)
 	if len(samples) == 0 {
-		f.Text(x, y+1, w, "--", render.White)
+		if y+1 < bottom {
+			f.Text(x, y+1, w, "--", render.White)
+		}
 		return
 	}
 	cols := max(1, w/14)
@@ -240,51 +374,6 @@ func number(v *float64) float64 {
 	}
 	return *v
 }
-func cores(v []float64) string {
-	if len(v) == 0 {
-		return "--"
-	}
-	var b strings.Builder
-	for i, n := range v {
-		if i > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString(fmt.Sprintf("%d:%s", i, bar(n)))
-	}
-	return b.String()
-}
-
-func (u *UI) card(f *render.Frame, x, y, w, h int, label string, current *float64, total float64, reading string, hist int) {
-	if w <= 0 || h <= 0 {
-		return
-	}
-	f.Text(x, y, w, label, render.BrightBlack)
-	if hist >= 0 {
-		offset := len(label) + 1
-		f.Text(x+offset, y, w-offset, spark(u.Technical.History[hist], w-offset), render.White)
-		if h > 1 {
-			f.Text(x, y+1, w, reading, render.White)
-		}
-		return
-	}
-	if h == 2 {
-		if current != nil && total > 0 && w-len(reading) >= 5 {
-			f.Text(x, y+1, w, progress(*current, total, w-len(reading)-1)+" "+reading, render.White)
-		} else {
-			f.Text(x, y+1, w, reading, render.White)
-		}
-		return
-	}
-	if h > 1 {
-		if current != nil && total > 0 {
-			f.Text(x, y+1, w, progress(*current, total, w), render.White)
-		}
-	}
-	if h > 2 {
-		f.Text(x, y+2, w, reading, render.White)
-	}
-}
-
 func progress(current, total float64, width int) string {
 	if width < 2 || total <= 0 {
 		return ""
@@ -320,117 +409,6 @@ func spark(history []float64, width int) string {
 	}
 	return b.String()
 }
-func bar(v float64) string {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return "?"
-	}
-	const levels = " .:-=+*#%@"
-	return string(levels[int(math.Round(clamp(v/100, 0, 1)*float64(len(levels)-1)))])
-}
-
-func (u *UI) drawShared(f *render.Frame, x, y, w, h int) {
-	u.panel(f, x, y, w, h, "Shared", render.White)
-	if h < 3 {
-		return
-	}
-	s := u.Technical.Latest
-	innerX, innerW := x+2, max(0, w-4)
-	half := innerW / 2
-	fanH := 2
-	if h >= 13 {
-		fanH = 4
-	} else if h < 6 {
-		fanH = 1
-	}
-	u.fanSlot(f, innerX, y+1, half, fanH, "FAN 1", s.FanRPM, s.FanPct, u.Technical.FanPhase)
-	u.fanSlot(f, innerX+half, y+1, innerW-half, fanH, "FAN 2", s.Fan2RPM, s.Fan2Pct, u.Technical.Fan2Phase)
-
-	sensorY := y + 1 + fanH
-	if sensorY >= y+h-1 {
-		return
-	}
-	gaugeH := min(5, y+h-3-sensorY)
-	for i, sensor := range []struct {
-		label string
-		temp  *float64
-	}{{"GPU", s.GPUTempC}, {"HOTSPOT", s.HotspotC}, {"VRAM", s.VRAMTempC}} {
-		start := innerW * i / 3
-		width := innerW*(i+1)/3 - start
-		sensorX := innerX + start
-		if gaugeH >= 3 && width >= 9 {
-			f.Text(sensorX, sensorY, width, sensor.label, render.White)
-			drawGauge(f, sensorX, sensorY+1, width, gaugeH, sensor.temp)
-			f.Text(sensorX, sensorY+1+gaugeH, width, value(sensor.temp, " C"), temperatureColor(sensor.temp))
-		} else {
-			f.Text(sensorX, sensorY, width, sensor.label+" "+value(sensor.temp, " C"), temperatureColor(sensor.temp))
-		}
-	}
-	if h >= 14 && s.Status != "" {
-		f.Text(innerX, y+h-2, innerW, "STATUS  "+s.Status, render.BrightBlack)
-	}
-}
-
-func (u *UI) fanSlot(f *render.Frame, x, y, w, h int, label string, rpm, pct *float64, phase float64) {
-	if h <= 0 || w <= 0 {
-		return
-	}
-	readout := value(rpm, " RPM")
-	if pct != nil {
-		readout += "  " + value(pct, "%")
-	}
-	if h == 1 || w < 12 {
-		f.Text(x, y, w, label+" "+readout, render.White)
-		return
-	}
-	f.Text(x, y, w, label, render.White)
-	if h < 4 {
-		rotor := [4]string{"|", "/", "-", "\\"}
-		f.Text(x, y+1, w, rotor[int(phase*4)%4]+" "+readout, render.White)
-		return
-	}
-	frames := [4][3]string{{"  |  ", "--O--", "  |  "}, {"\\   /", "  O  ", "/   \\"}, {"  /  ", "--O--", "  \\  "}, {"/   \\", "  O  ", "\\   /"}}
-	for i, line := range frames[int(phase*4)%4] {
-		f.Text(x, y+1+i, w, line, render.White)
-	}
-	f.Text(x+6, y+2, w-6, readout, render.White)
-}
-
-func temperatureColor(temp *float64) render.Color {
-	switch {
-	case temp == nil:
-		return render.BrightBlack
-	case *temp >= 85:
-		return render.BrightRed
-	case *temp >= 65:
-		return render.BrightYellow
-	default:
-		return render.BrightGreen
-	}
-}
-
-func drawGauge(f *render.Frame, x, y, w, h int, temp *float64) {
-	radius := min(9, (w-2)/2)
-	height := h - 1
-	cx, cy := x+radius, y+height
-	for i := 0; i <= 22; i++ {
-		a := math.Pi - float64(i)*math.Pi/22
-		px := cx + int(math.Round(float64(radius)*math.Cos(a)))
-		py := cy - int(math.Round(float64(height)*math.Sin(a)))
-		mark := float64(i) * 5
-		f.Put(px, py, render.Cell{Rune: '.', FG: temperatureColor(&mark)})
-	}
-	if temp != nil {
-		a := math.Pi - clamp(*temp/110, 0, 1)*math.Pi
-		dx := int(math.Round(float64(radius-1) * math.Cos(a)))
-		dy := -int(math.Round(float64(height-1) * math.Sin(a)))
-		steps := max(1, abs(dx), abs(dy))
-		for i := 1; i <= steps; i++ {
-			f.Put(cx+dx*i/steps, cy+dy*i/steps, render.Cell{Rune: '*', FG: temperatureColor(temp)})
-		}
-	}
-	f.Put(cx, cy, render.Cell{Rune: 'O', FG: render.White})
-}
-
 func clamp(v, lo, hi float64) float64 { return math.Max(lo, math.Min(hi, v)) }
 func abs(v int) int {
 	if v < 0 {

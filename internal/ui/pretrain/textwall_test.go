@@ -45,3 +45,42 @@ func TestWallWrapAndExternalControls(t *testing.T) {
 		t.Fatalf("wrapped lines: %q", got)
 	}
 }
+
+func TestWallTimelineOutlivesRecentHistory(t *testing.T) {
+	u := UI{Tab: 4}
+	prompt, text := "Pinned prompt", "synthetic continuation"
+	seed := int64(0)
+	observe := func(step int64) {
+		if !u.ObserveTextWall(TextWallSample{Step: &step, Kind: "fixed", Prompt: prompt, Continuation: &text,
+			Generation: &GenerationMetadata{Seed: &seed}, Synthetic: true}) {
+			t.Fatalf("rejected step %d", step)
+		}
+	}
+	for i := 1; i <= 1000; i++ {
+		observe(int64(i))
+	}
+	observe(0)
+	observe(990)
+	recent := u.textWall.fixed
+	if len(recent) != wallHistoryLimit || recent[len(recent)-1].step != 1000 {
+		t.Fatal("late entries should not displace the latest steps")
+	}
+	checkpoints := u.textWall.timeline.samples()
+	if len(checkpoints) > 33 || checkpoints[0].step != 0 || checkpoints[len(checkpoints)-1].step != 1000 {
+		t.Fatal("lost early or latest checkpoint or exceeded timeline bound")
+	}
+	var f render.Frame
+	f.Resize(160, 50)
+	u.Draw(&f)
+	for _, want := range []string{"+ Step 0", "+ Step 320", "+ Step 672", "+ Step 1000"} {
+		if !strings.Contains(scopeFrameText(&f), want) {
+			t.Errorf("missing Overview checkpoint %q", want)
+		}
+	}
+	u.Key('4')
+	clear(f.Cells)
+	u.Draw(&f)
+	if !strings.Contains(scopeFrameText(&f), "Seed 0") {
+		t.Fatal("explicit zero seed was lost")
+	}
+}

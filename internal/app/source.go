@@ -156,6 +156,9 @@ func decodeRecord(b []byte) (Event, error) {
 	if err := json.Unmarshal(envelope.Technical, &sample); err != nil {
 		return Event{}, err
 	}
+	if err := sample.Validate(); err != nil {
+		return Event{}, err
+	}
 	e.Technical = &sample
 	return e, nil
 }

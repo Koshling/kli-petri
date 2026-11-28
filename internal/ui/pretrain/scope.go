@@ -17,7 +17,6 @@ type ScopeSample struct {
 	ValidationLoss  *float64 `json:"validation_loss"`
 	GradientNorm    *float64 `json:"gradient_norm"` // Before clipping.
 	ClippingLimit   *float64 `json:"gradient_clip_threshold"`
-	UpdateRatio     *float64 `json:"update_weight_ratio"`
 	Entropy         *float64 `json:"prediction_entropy"`
 	Accuracy        *float64 `json:"token_accuracy"` // Fraction in [0,1].
 	LearningRate    *float64 `json:"learning_rate"`
@@ -67,7 +66,6 @@ const (
 	scopeTrain = iota
 	scopeValidation
 	scopeGrad
-	scopeUpdate
 	scopeEntropy
 	scopeAccuracy
 	scopeLR
@@ -82,7 +80,6 @@ var scopeSignals = [...]struct {
 	metric int
 }{
 	{"GRADIENT NORM", scopeGrad},
-	{"UPDATE / WEIGHT RATIO", scopeUpdate},
 	{"PREDICTION ENTROPY", scopeEntropy},
 	{"TOKEN ACCURACY (%)", scopeAccuracy},
 	{"LEARNING RATE", scopeLR},
@@ -91,7 +88,7 @@ var scopeSignals = [...]struct {
 func (s *scopeState) traces() [scopeMetricCount][]render.PlotPoint {
 	var traces [scopeMetricCount][]render.PlotPoint
 	for _, sample := range s.samples {
-		values := [...]*float64{sample.TrainingLoss, sample.ValidationLoss, sample.GradientNorm, sample.UpdateRatio, sample.Entropy, sample.Accuracy, sample.LearningRate, sample.ClippingLimit, sample.TokensPerSecond, sample.StepTimeMS}
+		values := [...]*float64{sample.TrainingLoss, sample.ValidationLoss, sample.GradientNorm, sample.Entropy, sample.Accuracy, sample.LearningRate, sample.ClippingLimit, sample.TokensPerSecond, sample.StepTimeMS}
 		for i, v := range values {
 			if v == nil {
 				continue
@@ -224,7 +221,6 @@ func (u *UI) scopeDetails(f *render.Frame, y, h int, step int64, traces [scopeMe
 	optimization("Learn rate", scopeReading(traces[scopeLR]), scopeLR)
 	optimization("Grad norm", scopeReading(traces[scopeGrad]), scopeGrad)
 	optimization("Clip limit", scopeReading(traces[scopeClip]), -1)
-	optimization("Update/weight", scopeReading(traces[scopeUpdate]), -1)
 
 	training := column(2, "TRAINING")
 	training("Tok/s", scopeReading(traces[scopeThroughput]), scopeThroughput)

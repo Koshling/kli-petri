@@ -3,7 +3,6 @@ package pretrain
 import (
 	"fmt"
 	"math"
-	"slices"
 	"strings"
 
 	"github.com/Koshling/kli-petri/internal/render"
@@ -230,40 +229,52 @@ func (u *UI) overviewTechnical(f *render.Frame, a petriArea) {
 		overviewLines(f, a, a.y+1, render.BrightBlack, "No hardware samples")
 		return
 	}
-	s := u.Technical.Latest
+	t := &u.Technical
+	s := t.Latest
 	row := a.y + 1
-	resources := []struct {
-		label, reading string
-		value          *float64
-		total          float64
-	}{
-		{"GPU", value(s.GPUComputePct, "%"), s.GPUComputePct, 100},
-		{"CPU", value(s.CPUPercent, "%"), s.CPUPercent, 100},
-		{"VRAM", pairGB(s.VRAMUsedGB, s.VRAMTotalGB), s.VRAMUsedGB, number(s.VRAMTotalGB)},
-		{"RAM", pairGB(s.RAMUsedGB, s.RAMTotalGB), s.RAMUsedGB, number(s.RAMTotalGB)},
-	}
-	for _, r := range resources {
-		overviewLines(f, a, row, render.White, r.label+"  "+r.reading)
+	metrics := s.metrics()
+	for _, field := range [...][2]int{{gpuGroup, 0}, {otherGroup, 0}, {gpuGroup, 2}, {otherGroup, 1}} {
+		group, i := field[0], field[1]
+		if t.known[group]&(1<<i) == 0 {
+			continue
+		}
+		m := metrics[group][i]
+		label := m.short
+		if label == "" {
+			label = m.label
+		}
+		overviewLines(f, a, row, render.White, label+"  "+m.reading())
 		row++
-		if a.h >= 17 && r.value != nil && r.total > 0 {
-			overviewLines(f, a, row, render.BrightBlack, progress(*r.value, r.total, a.w-4))
+		if a.h >= 17 && m.current != nil && m.total() > 0 && row < a.y+a.h-1 {
+			m.drawBar(f, a.x+2, row, a.w-4)
 			row++
 		}
 	}
-	row++
-	for i, temp := range []*float64{s.GPUTempC, s.HotspotC, s.VRAMTempC} {
-		if temp != nil {
-			overviewLines(f, a, row, temperatureColor(temp), []string{"GPU", "Hotspot", "VRAM"}[i]+" temp "+value(temp, " C"))
+	for _, energy := range [...]struct {
+		label, unit string
+		current     *float64
+	}{
+		{"GPU power", " W", s.PowerW},
+		{"GPU energy", " Wh", s.GPUEnergyWh},
+		{"System energy", " Wh", s.SystemEnergyWh},
+	} {
+		if energy.current != nil {
+			overviewLines(f, a, row, render.White, energy.label+" "+value(energy.current, energy.unit))
 			row++
 		}
 	}
-	overviewLines(f, a, row, render.White, "Power "+value(s.PowerW, " W"), "GPU energy "+value(u.Technical.gpuEnergy, " Wh"))
-	row += 3
-	for i, stat := range u.Technical.stats {
+	for _, temp := range t.temps {
+		if row >= a.y+a.h-1 {
+			break
+		}
+		overviewLines(f, a, row, temp.color(), temp.label()+" "+value(temp.Celsius, " C"))
+		row++
+	}
+	for i, stat := range t.stats {
 		if stat.count == 0 {
 			continue
 		}
-		tag, unit := []string{"GPU", "CPU", "Power"}[i], []string{"%", "%", "W"}[i]
+		tag, unit := []string{"GPU", "CPU", "GPU power"}[i], []string{"%", "%", "W"}[i]
 		overviewLines(f, a, row, render.White, fmt.Sprintf("%s avg / peak", tag), fmt.Sprintf(" %.1f / %.1f %s", stat.mean, stat.peak, unit))
 		row += 2
 	}
@@ -285,36 +296,21 @@ func (u *UI) overviewText(f *render.Frame, a petriArea) {
 	start := a.y + len(prompt) + 2
 	available := a.y + a.h - 1 - start
 	count := min(4, max(0, available/2))
-	entries := u.textWall.fixed
+	entries := u.textWall.timeline.samples()
 	if count == 0 || len(entries) == 0 {
 		return
 	}
-	// A temporary index order lets the overview remain chronological even
-	// when the stream delivers a generation late.
-	order := make([]int, len(entries))
-	for i := range order {
-		order[i] = i
-	}
-	slices.SortStableFunc(order, func(i, j int) int {
-		if entries[i].step < entries[j].step {
-			return -1
-		}
-		if entries[i].step > entries[j].step {
-			return 1
-		}
-		return 0
-	})
-	count = min(count, len(order))
+	count = min(count, len(entries))
 	height := available / count
 	previous := -1
 	for i := 0; i < count; i++ {
-		index := len(order) - 1
+		index := len(entries) - 1
 		if count > 1 && i < count-1 {
-			first, last := entries[order[0]].step, entries[order[len(order)-1]].step
+			first, last := entries[0].step, entries[len(entries)-1].step
 			want := float64(last-first) * float64(i) / float64(count-1)
 			index = previous + 1
-			for next := index + 1; next <= len(order)-count+i; next++ {
-				distance := func(j int) float64 { return math.Abs(float64(entries[order[j]].step-first) - want) }
+			for next := index + 1; next <= len(entries)-count+i; next++ {
+				distance := func(j int) float64 { return math.Abs(float64(entries[j].step-first) - want) }
 				if distance(next) >= distance(index) {
 					break
 				}
@@ -322,7 +318,7 @@ func (u *UI) overviewText(f *render.Frame, a petriArea) {
 			}
 		}
 		previous = index
-		entry := entries[order[index]]
+		entry := entries[index]
 		row := start + i*height
 		overviewLines(f, a, row, render.BrightBlack, fmt.Sprintf("+ Step %d", entry.step))
 		lines := wallWrap(entry.text, w)

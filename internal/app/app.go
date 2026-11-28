@@ -39,6 +39,7 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 	defer resize.Stop()
 	var anim *time.Ticker
 	var animC <-chan time.Time
+	var lastPetriTick time.Time
 	defer func() {
 		if anim != nil {
 			anim.Stop()
@@ -47,16 +48,6 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 	dirty := true
 	restoring := false
 	for {
-		active := !restoring && ui.Animating()
-		if active && anim == nil {
-			anim = time.NewTicker(time.Second / 30)
-			animC = anim.C
-		}
-		if !active && anim != nil {
-			anim.Stop()
-			anim = nil
-			animC = nil
-		}
 		if dirty {
 			sz, err := in.Size()
 			if err != nil {
@@ -74,6 +65,17 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 			}
 			dirty = false
 		}
+		active := !restoring && ui.Animating()
+		if active && anim == nil {
+			anim = time.NewTicker(time.Second / 30)
+			animC = anim.C
+			lastPetriTick = time.Now()
+		}
+		if !active && anim != nil {
+			anim.Stop()
+			anim = nil
+			animC = nil
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -85,7 +87,11 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 			if key == 'q' || key == 'Q' || key == 3 {
 				return nil
 			}
+			oldTab := ui.Tab
 			dirty = ui.Key(key)
+			if ui.Tab == 0 && oldTab != ui.Tab {
+				lastPetriTick = time.Now()
+			}
 		case e, ok := <-in.Events:
 			if !ok {
 				in.Events = nil
@@ -126,13 +132,15 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 				ui.ObserveOverview(*e.Overview)
 				dirty = ui.Tab == 4
 			}
-			if e.Data {
-				dirty = dirty || (e.Technical == nil && e.Scope == nil && e.TextWall == nil && e.Petri == nil && e.Overview == nil)
-			}
 			dirty = e.Restored || (dirty && !e.Historical)
 		case <-animC:
-			ui.Tick(time.Second / 30)
-			dirty = true
+			dt := time.Second / 30
+			if ui.Tab == 0 {
+				now := time.Now()
+				dt = now.Sub(lastPetriTick)
+				lastPetriTick = now
+			}
+			dirty = ui.Tick(dt)
 		case <-resize.C:
 			sz, err := in.Size()
 			if err != nil {

@@ -1,6 +1,8 @@
 package pretrain
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
@@ -16,11 +18,23 @@ type PetriSample struct {
 	Layers      int               `json:"layers"`
 	Step        *int64            `json:"step"`
 	Focus       PetriFocus        `json:"focus"`
-	Activations [][]float64       `json:"activations"`
-	Gradients   [][]float64       `json:"gradients"`
-	TopK        []PetriPrediction `json:"top_k"`
+	Activations petriMatrix       `json:"activations"` // Outputs of the focused component.
+	Gradients   petriMatrix       `json:"gradients"`   // Loss derivatives for the same output cells.
+	Attention   *PetriAttention   `json:"attention"`
+	TopK        []PetriPrediction `json:"top_k"` // Predictions at the entire model's output.
 	Entropy     *float64          `json:"entropy"`
 	Synthetic   bool              `json:"synthetic"`
+}
+
+type petriMatrix [][]float64
+
+func (m *petriMatrix) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if !bytes.Equal(data, []byte("null")) && bytes.Contains(data, []byte("null")) {
+		return fmt.Errorf("petri matrix cells and rows cannot be null")
+	}
+	// The standard decoder would silently turn null cells into zeroes.
+	return json.Unmarshal(data, (*[][]float64)(m))
 }
 
 type PetriFocus struct {
@@ -61,6 +75,23 @@ func (s PetriSample) Validate() error {
 			if len(row) != width {
 				return fmt.Errorf("petri slice must be rectangular")
 			}
+			for _, value := range row {
+				if math.IsNaN(value) || math.IsInf(value, 0) {
+					return fmt.Errorf("petri slice values must be finite")
+				}
+			}
+		}
+	}
+	if len(s.Activations) != 0 && len(s.Gradients) != 0 &&
+		(len(s.Activations) != len(s.Gradients) || len(s.Activations[0]) != len(s.Gradients[0])) {
+		return fmt.Errorf("petri gradients must match the activation slice shape")
+	}
+	if s.Attention != nil {
+		if s.Focus.Module != "attention" {
+			return fmt.Errorf("petri attention matrix requires an attention focus")
+		}
+		if err := s.Attention.validate(); err != nil {
+			return err
 		}
 	}
 	if len(s.TopK) > 32 {
@@ -104,6 +135,8 @@ type petriState struct {
 	transitionDuration      time.Duration
 	full                    bool
 	synthetic               bool
+	signalElapsed           time.Duration
+	signalVisible           bool
 }
 
 func (u *UI) SetPetriTransitionDuration(duration time.Duration) {
@@ -127,6 +160,7 @@ func (u *UI) observePetri(sample PetriSample, animate bool) {
 	})
 	if !animate {
 		s.finishTransition()
+		s.signalElapsed = 0
 		s.current = &sample
 	} else {
 		s.observe(&sample)
@@ -151,6 +185,9 @@ func (s *petriState) observe(sample *PetriSample) {
 	}
 	current := targetOf(s.current)
 	if current == destination {
+		if (s.current.Attention == nil) != (sample.Attention == nil) {
+			s.signalElapsed = 0
+		}
 		s.current = sample
 		return
 	}
@@ -163,6 +200,7 @@ func (s *petriState) observe(sample *PetriSample) {
 }
 
 func (s *petriState) start(from petriTarget, target *PetriSample, full bool) {
+	s.signalElapsed = 0
 	duration := petriLocalMove
 	if full {
 		duration = s.transitionDuration
@@ -220,11 +258,12 @@ type petriArea struct{ x, y, w, h int }
 
 func (u *UI) drawPetri(f *render.Frame) {
 	const top = 4
+	s := &u.petri
+	s.signalVisible = false
 	h := f.H - top
 	if h < 1 || f.W < 3 {
 		return
 	}
-	s := &u.petri
 	if s.target != nil && s.full {
 		u.drawPetriTransition(f, petriArea{0, top, f.W, h})
 		return
@@ -241,7 +280,7 @@ func (u *UI) drawPetri(f *render.Frame) {
 	u.drawPetriMap(f, petriArea{0, top, side, upper}, observed)
 	u.petriHeat(f, petriArea{0, top + upper, side, h - upper}, observed, true)
 	u.drawPetriFocus(f, petriArea{side, top, middle, h}, observed)
-	u.petriHeat(f, petriArea{right, top, side, upper}, observed, false)
+	u.drawPetriSignal(f, petriArea{right, top, side, upper}, observed)
 	u.petriPrediction(f, petriArea{right, top + upper, side, h - upper}, observed)
 }
 
@@ -322,6 +361,9 @@ func (u *UI) petriHeat(f *render.Frame, a petriArea, s *PetriSample, gradient bo
 	if gradient {
 		legend = fmt.Sprintf("magnitude   peak %.3g", peak)
 	}
+	if len(legend) > w {
+		legend = fmt.Sprintf("peak %.3g", peak)
+	}
 	f.Text(a.x+2, a.y+1, w, legend, render.BrightBlack)
 	drawPetriField(f, petriArea{a.x + 2, a.y + 2, w, h}, matrix, peak, gradient)
 }
@@ -387,6 +429,9 @@ func (u *UI) petriPrediction(f *render.Frame, a petriArea, s *PetriSample) {
 		legend := fmt.Sprintf("Top-%d mass %.1f%%", len(s.TopK), mass*100)
 		if s.Entropy != nil {
 			legend += fmt.Sprintf("  |  H %.3g nats", *s.Entropy)
+		}
+		if len(legend)+15 <= w {
+			legend += " | Model output"
 		}
 		f.Text(x, y, w, legend, render.BrightBlack)
 		y++

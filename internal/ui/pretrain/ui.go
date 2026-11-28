@@ -35,6 +35,8 @@ func (u *UI) Key(key rune) bool {
 	}
 	if u.Tab == 0 {
 		u.petri.finishTransition()
+		u.petri.signalElapsed = 0
+		u.petri.signalVisible = false
 	}
 	u.Tab = n
 	return true

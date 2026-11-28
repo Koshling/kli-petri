@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,75 @@ import (
 	"github.com/Koshling/kli-petri/internal/render"
 	"github.com/Koshling/kli-petri/internal/ui/pretrain"
 )
+
+func TestAdaptiveTechnicalExamples(t *testing.T) {
+	for _, name := range []string{"minimal", "expanded"} {
+		t.Run(name, func(t *testing.T) {
+			var samples []*pretrain.TechnicalSample
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			events := make(chan Event)
+			go ReadSource(ctx, filepath.Join("..", "..", "examples", "technical-"+name+"-synthetic.jsonl"), events)
+			for e := range events {
+				if e.Err != nil || e.Technical == nil || e.Technical.Status != "SYNTHETIC" {
+					t.Fatalf("invalid synthetic record: %+v", e)
+				}
+				samples = append(samples, e.Technical)
+			}
+			if len(samples) == 0 {
+				t.Fatal("empty example")
+			}
+			if name == "minimal" {
+				s := samples[0]
+				if len(samples) != 1 || s.GPUComputePct == nil || *s.GPUComputePct != 0 ||
+					s.CPUTempC == nil || s.CPUPercent != nil || len(s.Fans) != 0 {
+					t.Fatal("minimal example must distinguish a real zero from an absent field")
+				}
+				return
+			}
+			s := samples[0]
+			if len(samples) < 3 || len(s.Fans) < 4 || len(s.Temperatures) < 4 ||
+				s.SystemEnergyWh == nil || s.GPUEnergyWh == nil || s.PCIeRXMBps == nil ||
+				!s.CPUComparable || !s.RAMComparable || !s.VRAMComparable {
+				t.Fatal("expanded record missing expected hardware readings")
+			}
+			gap := samples[1]
+			if gap.PCIeTXMBps != nil || gap.TrainingRAMGB != nil || gap.Temperatures[0].Celsius != nil {
+				t.Fatal("missing readings must stay nil")
+			}
+			ui := pretrain.UI{Tab: 4}
+			ui.Observe(*s)
+			var f render.Frame
+			f.Resize(160, 50)
+			ui.Draw(&f)
+			var text strings.Builder
+			for _, c := range f.Cells {
+				text.WriteRune(c.Rune)
+			}
+			for _, want := range []string{"GPU energy 58 Wh", "System energy 92 Wh", "GPU Hotspot 79 C"} {
+				if !strings.Contains(text.String(), want) {
+					t.Errorf("Overview missing %q", want)
+				}
+			}
+		})
+	}
+}
+
+func TestTechnicalSensorLimits(t *testing.T) {
+	var sensors []string
+	for i := 0; i < 25; i++ {
+		sensors = append(sensors, fmt.Sprintf(`{"id":"%d","device":"GPU"}`, i))
+	}
+	for _, fields := range []string{
+		`"fans":[` + strings.Join(sensors, ",") + `]`,
+		`"temperatures":[{"id":"gpu","device":"GPU"},{"id":"gpu","device":"GPU"}]`,
+		`"fans":[{"id":"gpu"}]`,
+	} {
+		if _, err := decodeRecord([]byte(`{"type":"technical","technical":{` + fields + `}}`)); err == nil {
+			t.Errorf("invalid collection passed: %s", fields)
+		}
+	}
+}
 
 func TestReadSource(t *testing.T) {
 	for _, tc := range []struct {

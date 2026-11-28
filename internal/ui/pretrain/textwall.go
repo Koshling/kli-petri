@@ -2,6 +2,9 @@ package pretrain
 
 import (
 	"fmt"
+	"math"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/Koshling/kli-petri/internal/render"
@@ -9,12 +12,21 @@ import (
 
 // TextWallSample is a provisional record from an external generation source.
 type TextWallSample struct {
-	Step         *int64  `json:"step"`
-	Kind         string  `json:"kind"`
-	Prompt       string  `json:"prompt"`
-	Continuation *string `json:"continuation"`
-	Source       string  `json:"source"`
-	Synthetic    bool    `json:"synthetic"`
+	Step         *int64              `json:"step"`
+	Kind         string              `json:"kind"`
+	Prompt       string              `json:"prompt"`
+	Continuation *string             `json:"continuation"`
+	Source       string              `json:"source"`
+	Synthetic    bool                `json:"synthetic"`
+	Generation   *GenerationMetadata `json:"generation"`
+}
+
+type GenerationMetadata struct {
+	Seed        *int64   `json:"seed"`
+	Temperature *float64 `json:"temperature"`
+	TopP        *float64 `json:"top_p"`
+	TopK        *int     `json:"top_k"`
+	DoSample    *bool    `json:"do_sample"`
 }
 
 func (s TextWallSample) Validate() error {
@@ -27,6 +39,17 @@ func (s TextWallSample) Validate() error {
 	if s.Kind == "variable" && strings.TrimSpace(s.Prompt) == "" {
 		return fmt.Errorf("text_wall variable record requires a prompt")
 	}
+	if g := s.Generation; g != nil {
+		if t := g.Temperature; t != nil && (math.IsNaN(*t) || math.IsInf(*t, 0) || *t < 0) {
+			return fmt.Errorf("text_wall generation temperature must be finite and nonnegative")
+		}
+		if p := g.TopP; p != nil && (math.IsNaN(*p) || *p < 0 || *p > 1) {
+			return fmt.Errorf("text_wall generation top_p must be in [0,1]")
+		}
+		if k := g.TopK; k != nil && *k < 0 {
+			return fmt.Errorf("text_wall generation top_k must be nonnegative")
+		}
+	}
 	return nil
 }
 
@@ -35,11 +58,13 @@ const wallHistoryLimit = 48
 type wallEntry struct {
 	step                 int64
 	prompt, text, source string
+	generation           *GenerationMetadata
 }
 
 type textWallState struct {
 	fixedPrompt     string
 	fixed, variable []wallEntry
+	timeline        wallTimeline
 	synthetic       bool
 }
 
@@ -63,13 +88,77 @@ func (u *UI) ObserveTextWall(s TextWallSample) bool {
 		prompt = ""
 	}
 	w.synthetic = w.synthetic || s.Synthetic
-	if len(*history) == wallHistoryLimit {
-		copy(*history, (*history)[1:])
-		*history = (*history)[:wallHistoryLimit-1]
+	entry := wallEntry{step: *s.Step, prompt: prompt, text: wallText(*s.Continuation, 8192),
+		source: wallText(s.Source, 128), generation: s.Generation}
+	if s.Kind == "fixed" {
+		w.timeline.observe(entry)
 	}
-	*history = append(*history, wallEntry{step: *s.Step, prompt: prompt,
-		text: wallText(*s.Continuation, 8192), source: wallText(s.Source, 128)})
+	at := sort.Search(len(*history), func(i int) bool { return (*history)[i].step > entry.step })
+	if len(*history) == wallHistoryLimit {
+		if at > 0 {
+			copy((*history)[:at-1], (*history)[1:at])
+			(*history)[at-1] = entry
+		}
+		return true
+	}
+	*history = slices.Insert(*history, at, entry)
 	return true
+}
+
+// Keep the first generation in each step interval and pin the latest step.
+// Doubling the interval merges neighboring checkpoints over long runs.
+type wallTimeline struct {
+	stride      int64
+	checkpoints []wallEntry
+	latest      wallEntry
+}
+
+func (t *wallTimeline) observe(entry wallEntry) {
+	const limit = 32
+	if t.stride == 0 {
+		t.stride = 1
+		t.latest = entry
+	}
+	if entry.step >= t.latest.step {
+		t.latest = entry
+	}
+	first := entry.step
+	if len(t.checkpoints) != 0 {
+		first = min(first, t.checkpoints[0].step)
+	}
+	oldStride := t.stride
+	for t.latest.step/t.stride-first/t.stride >= limit {
+		t.stride *= 2
+	}
+	if t.stride != oldStride {
+		// Retain the earliest existing sample in each enlarged interval.
+		merged := t.checkpoints[:0]
+		for _, saved := range t.checkpoints {
+			if len(merged) == 0 || merged[len(merged)-1].step/t.stride != saved.step/t.stride {
+				merged = append(merged, saved)
+			}
+		}
+		clear(t.checkpoints[len(merged):])
+		t.checkpoints = merged
+	}
+	bucket := entry.step / t.stride
+	at := sort.Search(len(t.checkpoints), func(i int) bool { return t.checkpoints[i].step/t.stride >= bucket })
+	if at == len(t.checkpoints) || t.checkpoints[at].step/t.stride != bucket {
+		t.checkpoints = slices.Insert(t.checkpoints, at, entry)
+	} else if entry.step < t.checkpoints[at].step {
+		t.checkpoints[at] = entry
+	}
+}
+
+func (t *wallTimeline) samples() []wallEntry {
+	if len(t.checkpoints) == 0 {
+		return nil
+	}
+	end := len(t.checkpoints)
+	if t.checkpoints[end-1].step == t.latest.step {
+		end--
+	}
+	return append(slices.Clone(t.checkpoints[:end]), t.latest)
 }
 
 // Keep external content within the renderer's single-column ASCII policy.
@@ -138,6 +227,9 @@ func drawWallHistory(f *render.Frame, x, first, width, bottom int, entries []wal
 		header := fmt.Sprintf("Step %d", entry.step)
 		if variable && entry.source != "" {
 			header += "  |  " + strings.Join(strings.Fields(entry.source), " ")
+		}
+		if g := entry.generation; g != nil && g.Seed != nil {
+			header += fmt.Sprintf("  |  Seed %d", *g.Seed)
 		}
 		var prompt []string
 		if variable {
