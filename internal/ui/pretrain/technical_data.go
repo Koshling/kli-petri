@@ -78,6 +78,7 @@ type fanState struct {
 
 type TechnicalState struct {
 	Seen                    bool
+	synthetic               bool
 	Latest                  TechnicalSample
 	History                 [7][]timedPoint
 	packetTimes             [48]int64
@@ -124,6 +125,65 @@ func (s TechnicalSample) Validate() error {
 	}
 	return nil
 }
+
+// ValidatePacket also checks finite v1 readings. Legacy journals retain their
+// original acceptance rules, and exceptional numeric states remain distinct.
+func (s TechnicalSample) ValidatePacket() error {
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	for _, field := range [...]struct {
+		name  string
+		value *float64
+	}{
+		{"gpu_compute_pct", s.GPUComputePct}, {"memory_controller_pct", s.MemoryControllerPct},
+		{"cpu_pct", s.CPUPercent}, {"training_cpu_pct", s.TrainingCPUPct}, {"fan_pct", s.FanPct}, {"fan2_pct", s.Fan2Pct},
+	} {
+		if finiteReading(field.value) && !validPercent(*field.value) {
+			return fmt.Errorf("technical %s out of range [0,100]", field.name)
+		}
+	}
+	for i, reading := range s.CPUCoresPct {
+		if finite(reading) && !validPercent(reading) {
+			return fmt.Errorf("technical cpu_cores_pct[%d] out of range [0,100]", i)
+		}
+	}
+	for _, fan := range s.Fans {
+		if finiteReading(fan.RPM) && *fan.RPM < 0 ||
+			finiteReading(fan.Percent) && !validPercent(*fan.Percent) ||
+			finiteReading(fan.TargetPct) && !validPercent(*fan.TargetPct) {
+			return fmt.Errorf("technical fan %q on %q has out-of-range RPM or percent", fan.ID, fan.Device)
+		}
+	}
+	for _, field := range [...]struct {
+		name  string
+		value *float64
+	}{
+		{"vram_total_gb", s.VRAMTotalGB}, {"ram_total_gb", s.RAMTotalGB}, {"shared_gpu_total_gb", s.SharedGPUTotalGB},
+	} {
+		if finiteReading(field.value) && *field.value <= 0 {
+			return fmt.Errorf("technical %s must be positive", field.name)
+		}
+	}
+	for _, field := range [...]struct {
+		name  string
+		value *float64
+	}{
+		{"vram_used_gb", s.VRAMUsedGB}, {"ram_used_gb", s.RAMUsedGB}, {"training_ram_gb", s.TrainingRAMGB},
+		{"training_vram_gb", s.TrainingVRAMGB}, {"shared_gpu_used_gb", s.SharedGPUUsedGB},
+		{"core_clock_mhz", s.CoreClockMHz}, {"memory_clock_mhz", s.MemoryClockMHz}, {"cpu_clock_mhz", s.CPUClockMHz},
+		{"power_w", s.PowerW}, {"power_limit_w", s.PowerLimitW}, {"cpu_power_w", s.CPUPowerW},
+		{"pcie_rx_mb_s", s.PCIeRXMBps}, {"pcie_tx_mb_s", s.PCIeTXMBps},
+		{"gpu_energy_wh", s.GPUEnergyWh}, {"system_energy_wh", s.SystemEnergyWh}, {"fan_rpm", s.FanRPM}, {"fan2_rpm", s.Fan2RPM},
+	} {
+		if finiteReading(field.value) && *field.value < 0 {
+			return fmt.Errorf("technical %s must be nonnegative", field.name)
+		}
+	}
+	return nil
+}
+
+func validPercent(v float64) bool { return 0 <= v && v <= 100 }
 
 func validateSensors[T any](items []T, descriptor func(T) Sensor) error {
 	for i, item := range items {
@@ -231,6 +291,7 @@ func (t *TechnicalState) observeTemperature(temp TemperatureSample) {
 func (u *UI) Observe(s TechnicalSample) {
 	t := &u.Technical
 	t.Seen = true
+	t.synthetic = t.synthetic || s.Status == "SYNTHETIC"
 	t.observeSensors(s)
 	// Keep one copy of the sensor set; Latest holds the current scalar readings.
 	s.Fans, s.Temperatures = nil, nil

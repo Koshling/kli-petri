@@ -84,9 +84,9 @@ func TestPetriAttentionClockAndLocalEffect(t *testing.T) {
 			t.Fatalf("%v: missing attention view or metadata", size)
 		}
 		right := size[0] - size[0]*38/100
-		bottom := 4 + (size[1]-4+1)/2
+		bottom := petriPanelTop + (size[1]-petriPanelTop+1)/2
 		for i, c := range first.Cells {
-			if (i%size[0] < right || i/size[0] < 4 || i/size[0] >= bottom) && c != noisy.Cells[i] {
+			if (i%size[0] < right || i/size[0] < petriPanelTop || i/size[0] >= bottom) && c != noisy.Cells[i] {
 				t.Fatalf("%v: effect changed another panel at index %d", size, i)
 			}
 		}

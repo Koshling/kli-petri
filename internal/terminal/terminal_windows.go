@@ -2,8 +2,8 @@ package terminal
 
 import (
 	"errors"
+	"fmt"
 	"os"
-	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -41,30 +41,56 @@ func callOK(p *syscall.LazyProc, args ...uintptr) error {
 	return errors.New("console API call failed")
 }
 
+func consoleReady(result uintptr, callErr error) (bool, error) {
+	switch uint32(result) {
+	case 0:
+		return true, nil // WAIT_OBJECT_0
+	case 258:
+		return false, nil // WAIT_TIMEOUT
+	case 0xffffffff: // WAIT_FAILED
+		if callErr == nil || callErr == syscall.Errno(0) {
+			callErr = errors.New("no system error reported")
+		}
+		return false, fmt.Errorf("WaitForSingleObject: %w", callErr)
+	default:
+		return false, fmt.Errorf("WaitForSingleObject: unexpected result %#x", result)
+	}
+}
+
 func Open() (*Session, error) {
 	in, out := os.Stdin.Fd(), os.Stdout.Fd()
 	var im, om uint32
 	if err := callOK(getMode, in, uintptr(unsafe.Pointer(&im))); err != nil {
-		return nil, errors.New("interactive Windows console required: " + err.Error())
+		return nil, fmt.Errorf("interactive Windows console required: %w", err)
 	}
 	if err := callOK(getMode, out, uintptr(unsafe.Pointer(&om))); err != nil {
-		return nil, errors.New("interactive Windows console required: " + err.Error())
+		return nil, fmt.Errorf("interactive Windows console required: %w", err)
+	}
+	restoreInput := func() error {
+		if err := callOK(setMode, in, uintptr(im)); err != nil {
+			return fmt.Errorf("restore Windows console input mode: %w", err)
+		}
+		return nil
+	}
+	restoreOutput := func() error {
+		if err := callOK(setMode, out, uintptr(om)); err != nil {
+			return fmt.Errorf("restore Windows console output mode: %w", err)
+		}
+		return nil
 	}
 	if err := callOK(setMode, out, uintptr(om|4)); err != nil {
-		return nil, err
+		return nil, errors.Join(fmt.Errorf("set Windows console output mode: %w", err), restoreOutput())
 	}
 	if err := callOK(setMode, in, uintptr(im&^(2|4))); err != nil {
-		callOK(setMode, out, uintptr(om))
-		return nil, err
+		return nil, errors.Join(fmt.Errorf("set Windows console input mode: %w", err), restoreInput(), restoreOutput())
 	}
-	if _, err := os.Stdout.WriteString("\x1b[?1049h\x1b[?25l"); err != nil {
-		callOK(setMode, in, uintptr(im))
-		callOK(setMode, out, uintptr(om))
-		return nil, err
+	if err := writeTerminal(os.Stdout, "\x1b[?1049h\x1b[?25l"); err != nil {
+		return nil, errors.Join(err, restoreTerminal(os.Stdout, restoreInput, restoreOutput))
 	}
 	done := make(chan struct{})
 	finished := make(chan struct{})
 	keys := make(chan rune)
+	var inputErr error
 	go func() {
 		defer close(finished)
 		defer close(keys)
@@ -74,16 +100,22 @@ func Open() (*Session, error) {
 				return
 			default:
 			}
-			r, _, _ := waitInput.Call(in, 100)
-			if r != 0 {
+			r, _, callErr := waitInput.Call(in, 100)
+			ready, err := consoleReady(r, callErr)
+			if err != nil {
+				inputErr = err
+				return
+			}
+			if !ready {
 				continue
 			}
 			var rec inputRecord
 			var count uint32
-			if callOK(readInput, in, uintptr(unsafe.Pointer(&rec)), 1, uintptr(unsafe.Pointer(&count))) != nil {
+			if err := callOK(readInput, in, uintptr(unsafe.Pointer(&rec)), 1, uintptr(unsafe.Pointer(&count))); err != nil {
+				inputErr = fmt.Errorf("ReadConsoleInputW: %w", err)
 				return
 			}
-			if rec.Type != 1 || *(*uint32)(unsafe.Pointer(&rec.Data[0])) == 0 {
+			if count == 0 || rec.Type != 1 || *(*uint32)(unsafe.Pointer(&rec.Data[0])) == 0 {
 				continue
 			}
 			key := rune(*(*uint16)(unsafe.Pointer(&rec.Data[10])))
@@ -96,18 +128,15 @@ func Open() (*Session, error) {
 			}
 		}
 	}()
-	var once sync.Once
-	return &Session{Keys: keys, size: func() (int, int, error) {
+	return &Session{Keys: keys, inputError: func() error { return inputErr }, size: func() (int, int, error) {
 		var info screenInfo
 		if err := callOK(getInfo, out, uintptr(unsafe.Pointer(&info))); err != nil {
 			return 0, 0, err
 		}
-		return int(info.Window.Right - info.Window.Left + 1), int(info.Window.Bottom - info.Window.Top + 1), nil
+		return int(info.Window.Right) - int(info.Window.Left) + 1, int(info.Window.Bottom) - int(info.Window.Top) + 1, nil
 	}, close: func() error {
-		once.Do(func() { close(done); <-finished })
-		_, err := os.Stdout.WriteString("\x1b[0m\x1b[?25h\x1b[?1049l")
-		callOK(setMode, in, uintptr(im))
-		callOK(setMode, out, uintptr(om))
-		return err
+		close(done)
+		<-finished
+		return restoreTerminal(os.Stdout, restoreInput, restoreOutput)
 	}}, nil
 }

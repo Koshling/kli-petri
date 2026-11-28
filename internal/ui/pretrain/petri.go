@@ -17,6 +17,7 @@ type PetriSample struct {
 	Model       string            `json:"model"`
 	Layers      int               `json:"layers"`
 	Step        *int64            `json:"step"`
+	NextFocusT  *int64            `json:"next_focus_t"`
 	Focus       PetriFocus        `json:"focus"`
 	Activations petriMatrix       `json:"activations"` // Outputs of the focused component.
 	Gradients   petriMatrix       `json:"gradients"`   // Loss derivatives for the same output cells.
@@ -54,6 +55,9 @@ func (s PetriSample) Validate() error {
 	}
 	if s.Layers < 1 || s.Layers > 4096 || s.Focus.Layer == nil || *s.Focus.Layer < 0 || *s.Focus.Layer >= s.Layers {
 		return fmt.Errorf("petri focus layer must be within the declared model")
+	}
+	if s.NextFocusT != nil && *s.NextFocusT < 0 {
+		return fmt.Errorf("petri next_focus_t must be nonnegative")
 	}
 	switch s.Focus.Module {
 	case "attention", "mlp", "norm", "residual", "output":
@@ -130,6 +134,7 @@ type petriState struct {
 	current, target, queued *PetriSample
 	latest                  *PetriSample // Measurement state; aliases one of the camera snapshots.
 	lastPacketTime          int64
+	probe                   probeSchedule
 	from, lastRouteStart    petriTarget
 	elapsed, duration       time.Duration
 	transitionDuration      time.Duration
@@ -144,11 +149,20 @@ func (u *UI) SetPetriTransitionDuration(duration time.Duration) {
 }
 
 func (u *UI) ObservePetriPacket(sample PetriSample, packet *Packet, historical bool) bool {
+	return u.ObservePetriPacketAt(sample, packet, historical, time.Now())
+}
+
+func (u *UI) ObservePetriPacketAt(sample PetriSample, packet *Packet, historical bool, now time.Time) bool {
+	s := &u.petri
 	if packet != nil {
-		if packet.Time < u.petri.lastPacketTime {
+		if packet.Time < s.lastPacketTime {
 			return false
 		}
-		u.petri.lastPacketTime = packet.Time
+		s.lastPacketTime = packet.Time
+		if u.Run.Kind != "end" && packet.Time >= u.Run.Time {
+			sameFocus := s.latest != nil && targetOf(s.latest) == targetOf(&sample)
+			s.probe.observe(packet.Time, sameFocus, packet.Fields.Has("next_focus_t"), sample.NextFocusT, historical, now)
+		}
 	}
 	u.observePetri(sample, !historical && u.Tab == 0)
 	return true
@@ -272,8 +286,10 @@ func (s *petriState) progress() float64 {
 
 type petriArea struct{ x, y, w, h int }
 
+const petriPanelTop = 5
+
 func (u *UI) drawPetri(f *render.Frame) {
-	const top = 4
+	const top = petriPanelTop
 	s := &u.petri
 	s.signalVisible = false
 	h := f.H - top

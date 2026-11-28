@@ -103,6 +103,13 @@ required. For partial payloads the presence rules above apply. For snapshots,
 an omitted optional field may suppress its corresponding display. Units
 and ranges apply to finite values.
 
+The display remembers synthetic provenance for the session. Once a
+subsystem accepts synthetic data, its tab stays marked `SYNTHETIC DATA`
+because retained history may still contain those samples. Overview is
+marked if any contributing subsystem or the passport supplied synthetic
+data. Clearing or replacing a payload field still updates the field as
+usual. Use a new journal for a real experiment.
+
 ## `overview` — experiment passport
 
 Send an initial passport after start with a nonblank `name`. Later
@@ -152,9 +159,12 @@ distributed aggregation or measurement windows from these fields.
 One observed GPU and its host. Maintain consistent device, process and unit
 conventions throughout the run. Percent fields express 0–100 except
 `token_accuracy` in ASCIIloscope. In v1, GB means exactly 10⁹ bytes, and
-MB/s means 10⁶ bytes/s. Memory values are nonnegative, and capacities used
-as denominators are positive. Power and energy readings in this protocol
-are measured or estimated by the exporter. Petri does not integrate power.
+MB/s means 10⁶ bytes/s. Memory usage, clock frequencies, power, GPU and
+system energy, PCIe rates and fan RPM are nonnegative. The three memory
+capacity fields must be positive. Temperatures in Celsius may be
+negative. The legacy `energy_wh` has no receiver range check because its
+scope is unspecified. These checks apply to finite v1 readings. Power
+and energy are measured or estimated by the exporter.
 
 | Field | Type, unit | Meaning |
 | --- | --- | --- |
@@ -229,6 +239,7 @@ wins for its corresponding field.
 | `model` | string, required, nonnull | Nonempty model identifier shared by snapshots of this model. |
 | `layers` | integer > 0, required, nonnull | Layer count for the camera and focus. |
 | `focus` | object, required, nonnull | Component identity. `layer` is a required nonnull integer in [0,layers). `module` is a required nonnull string: `attention`, `mlp`, `norm`, `residual` or `output`. Optional nullable `parameters` is the component parameter count, integer ≥ 0. |
+| `next_focus_t` | integer ≥ 0, active ms | Planned time of the next focus change, in the same time base as envelope `t`. Optional and nullable. |
 | `activations` | rectangular array of number arrays | Selected output activation values of this component. |
 | `gradients` | rectangular array of number arrays | Loss derivatives with respect to the exact same activation elements. |
 | `attention` | object | Optional post-softmax slice for an `attention` focus. Fields below. |
@@ -243,6 +254,18 @@ transmitted. Missing matrices are unavailable for that snapshot.
 Do not export parameter gradients as activation derivatives. A 32×64 slice
 is a useful starting size. Petri displays finite cells against their
 observed absolute peak.
+
+The optional `next_focus_t` drives **NEXT PROBE** in Petri and Overview.
+The interval starts with the first accepted snapshot of the current focus.
+A present deadline replaces the schedule; omission on the same focus
+keeps it, and null clears it. A new focus starts a new interval. Late
+snapshots discarded by freshness cannot change the schedule. After a
+fresh schedule arrives, Petri estimates elapsed time using its own local
+monotonic clock and received measurement times. This estimate is not
+synchronized to the exporter. At or past the deadline the indicator waits
+at 100% for a new snapshot. Only a new focus can start an automatic camera
+transition. End and resume clear the schedule. Historical declarations
+are not used as live clock anchors after opening an existing journal.
 
 All fields in a supplied `attention` object are required and nonnull.
 
@@ -265,7 +288,7 @@ and map normalization are display operations.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `kind` | string, required, nonnull | `fixed` or `variable`. |
-| `prompt` | string | Required nonblank for every variable generation and for the first accepted fixed generation. Later fixed records may omit it or repeat the same prompt. |
+| `prompt` | string | Required nonblank for every variable generation and for the first accepted fixed generation. Later fixed records may omit it, set it to null, or repeat the exact decoded text before display conversion and truncation. |
 | `continuation` | string, required, nonnull | Complete generated suffix; an empty string is a valid generation. |
 | `source` | string | Optional label identifying the generation source. |
 | `generation` | object | Optional parameters used for this generation; subfields below. |
@@ -288,7 +311,11 @@ These are Petri limits rather than requirements of the format.
   Follow waits for a final newline before interpreting a pending line. One
   shot reading also accepts a complete final object without LF. File I/O
   errors and compatibility failures are fatal. Diagnostics are summarized
-  when the TUI closes.
+  when the TUI closes. The header distinguishes reading, restoring,
+  following and EOF, shows local time since the last accepted live data
+  record, and counts skipped records. Historical restoration alone does
+  not establish live data age. Neither age nor EOF determines whether
+  training is active.
 - Overview strings: 256 bytes each; run ID: 256 bytes. Petri model and Top-K
   token labels: 80 bytes. Camera layer limit: 4096. Matrix bounds: 64 rows
   × 128 columns. Top-K: 32 candidates, finite sum tolerance 0.000001.

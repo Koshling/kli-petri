@@ -11,6 +11,7 @@ func (u *UI) ObserveTechnicalPacket(sample TechnicalSample, p *Packet) {
 	}
 	t := &u.Technical
 	t.Seen = true
+	t.synthetic = t.synthetic || sample.Status == "SYNTHETIC"
 	t.observeMeasurements(sample, p, p.Time)
 	mergeFields(&t.Latest, &sample, p.Fields, t.packetTimes[:], p.Time,
 		"fans", "temperatures", "training_cpu_comparable", "training_ram_comparable", "training_vram_comparable")
