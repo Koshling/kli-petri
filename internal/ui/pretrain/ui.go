@@ -2,20 +2,33 @@ package pretrain
 
 import (
 	"fmt"
+	"time"
+
 	"github.com/Koshling/kli-petri/internal/render"
 )
 
 var Tabs = [...]string{"Petri", "ASCIIloscope", "Technical", "Text Wall", "Overview"}
 var colors = [...]render.Color{render.Green, render.Blue, render.White, render.White, render.White}
 
+// RunState is the most recent lifecycle metadata for the current journal.
+type RunState struct {
+	Kind, RunID, Mode, Status string
+	Version                   int64
+	StartedAt                 time.Time
+	Time                      int64
+	Step                      *int64
+}
+
 type UI struct {
-	Tab       int
-	Source    string
-	Technical TechnicalState
-	scope     scopeState
-	textWall  textWallState
-	petri     petriState
-	passport  OverviewPassport
+	Tab           int
+	Source        string
+	Technical     TechnicalState
+	scope         scopeState
+	textWall      textWallState
+	petri         petriState
+	passport      OverviewPassport
+	passportTimes [16]int64
+	Run           RunState
 }
 
 func (u *UI) Key(key rune) bool {
@@ -47,6 +60,13 @@ func (u *UI) Draw(f *render.Frame) {
 	status := "NO DATA SOURCE"
 	if u.Source != "" {
 		status = "SOURCE: " + u.Source
+	}
+	if u.Run.RunID != "" {
+		run := u.Run.Status
+		if run == "" {
+			run = "active"
+		}
+		status += "  |  " + run
 	}
 	f.Text(0, 0, f.W, "KLI-Petri  |  Pretrain  |  "+status, render.White)
 	menu := ""

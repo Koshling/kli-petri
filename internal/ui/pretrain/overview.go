@@ -42,6 +42,24 @@ func (p OverviewPassport) Validate() error {
 
 func (u *UI) ObserveOverview(p OverviewPassport) { u.passport = p }
 
+func (p OverviewPassport) ValidatePacket(packet Packet) error {
+	if packet.Fields.Has("name") && !packet.Fields.Null("name") && strings.TrimSpace(p.Name) == "" {
+		return fmt.Errorf("overview name must be nonempty when supplied")
+	}
+	if !packet.Fields.Has("name") || packet.Fields.Null("name") {
+		p.Name = "_"
+	}
+	return p.Validate()
+}
+
+func (u *UI) ObserveOverviewPacket(p OverviewPassport, packet *Packet) {
+	if packet == nil {
+		u.ObserveOverview(p)
+		return
+	}
+	mergeFields(&u.passport, &p, packet.Fields, u.passportTimes[:], packet.Time)
+}
+
 func (u *UI) drawOverview(f *render.Frame) {
 	const top = 4
 	h := f.H - top
@@ -62,14 +80,12 @@ func (u *UI) drawOverview(f *render.Frame) {
 }
 
 func (u *UI) overviewTokens() (done, target *int64) {
-	for i := len(u.scope.samples) - 1; i >= 0 && (done == nil || target == nil); i-- {
-		s := u.scope.samples[i]
-		if done == nil && s.Tokens != nil && *s.Tokens >= 0 {
-			done = s.Tokens
-		}
-		if target == nil && s.TargetTokens != nil && *s.TargetTokens > 0 {
-			target = s.TargetTokens
-		}
+	done, target = u.scope.counters[1].current, u.scope.counters[2].current
+	if done != nil && *done < 0 {
+		done = nil
+	}
+	if target != nil && *target <= 0 {
+		target = nil
 	}
 	return
 }
@@ -77,11 +93,11 @@ func (u *UI) overviewTokens() (done, target *int64) {
 func (u *UI) drawOverviewPassport(f *render.Frame, a, art petriArea) {
 	u.panel(f, a.x, a.y, a.w, a.h, "PROJECT PASSPORT", render.White)
 	p := u.passport
-	if p.Name == "" && u.petri.current != nil {
-		p.Name = u.petri.current.Model
+	if p.Name == "" && u.petri.latest != nil {
+		p.Name = u.petri.latest.Model
 	}
-	if p.Layers == nil && u.petri.current != nil {
-		n := int64(u.petri.current.Layers)
+	if p.Layers == nil && u.petri.latest != nil {
+		n := int64(u.petri.latest.Layers)
 		p.Layers = &n
 	}
 	done, target := u.overviewTokens()
@@ -154,7 +170,7 @@ func groupedCount(n int64) string {
 
 func (u *UI) overviewPetri(f *render.Frame, a petriArea) {
 	u.panel(f, a.x, a.y, a.w, a.h, "PETRI", render.BrightGreen)
-	s := u.petri.current
+	s := u.petri.latest
 	if s == nil {
 		overviewLines(f, a, a.y+1, render.BrightBlack, "No focus samples")
 		return
@@ -174,13 +190,15 @@ func (u *UI) overviewPetri(f *render.Frame, a petriArea) {
 		if len(m) == 0 {
 			continue
 		}
-		peak := 0.0
-		for _, values := range m {
-			for _, v := range values {
-				peak = max(peak, math.Abs(v))
-			}
+		peak, hasFinite, hasSpecial := matrixPeak(m)
+		reading := "--"
+		if hasFinite {
+			reading = fmt.Sprintf("%.3g", peak)
 		}
-		lines = append(lines, fmt.Sprintf("%s %dx%d  peak %.3g", []string{"Act", "Grad"}[i], len(m), len(m[0]), peak))
+		if hasSpecial {
+			reading += " ?"
+		}
+		lines = append(lines, fmt.Sprintf("%s %dx%d  peak %s", []string{"Act", "Grad"}[i], len(m), len(m[0]), reading))
 	}
 	if len(s.TopK) > 0 {
 		lines = append(lines, fmt.Sprintf("Top-1 %.1f%%", s.TopK[0].Probability*100))
@@ -194,11 +212,8 @@ func (u *UI) overviewScope(f *render.Frame, a petriArea) {
 		title = "SCOPE"
 	}
 	u.panel(f, a.x, a.y, a.w, a.h, title, render.BrightBlue)
-	first, last := int64(-1), int64(-1)
-	if samples := u.scope.samples; len(samples) > 0 {
-		first, last = *samples[0].Step, *samples[len(samples)-1].Step
-	}
 	traces := u.scope.traces()
+	first, last := u.scope.domain(traces)
 	plotH := max(0, a.h/2-2)
 	if a.w >= 18 && plotH >= 5 {
 		overviewLines(f, a, a.y+1, render.BrightBlack, "* Train   v Validation")
@@ -212,13 +227,10 @@ func (u *UI) overviewScope(f *render.Frame, a petriArea) {
 	if u.scope.bestLoss != nil {
 		best = fmt.Sprintf("%.4g", *u.scope.bestLoss)
 	}
-	lines := []string{"Train loss " + scopeReading(traces[scopeTrain]), "Val loss " + scopeReading(traces[scopeValidation]),
-		"Best loss " + best, "LR " + scopeReading(traces[scopeLR]), "Grad norm " + scopeReading(traces[scopeGrad])}
-	for i := len(u.scope.samples) - 1; i >= 0; i-- {
-		if p := u.scope.samples[i].Perplexity; p != nil && *p >= 1 {
-			lines = append(lines, fmt.Sprintf("Perplexity %.4g", *p))
-			break
-		}
+	lines := []string{"Train loss " + u.scope.reading(scopeTrain), "Val loss " + u.scope.reading(scopeValidation),
+		"Best loss " + best, "LR " + u.scope.reading(scopeLR), "Grad norm " + u.scope.reading(scopeGrad)}
+	if pp := u.scope.series[scopeMetricCount].current; pp != nil && (*pp >= 1 || !finite(*pp)) {
+		lines = append(lines, fmt.Sprintf("Perplexity %.4g", *pp))
 	}
 	overviewLines(f, a, a.y+2+plotH, render.White, lines...)
 }
@@ -253,12 +265,13 @@ func (u *UI) overviewTechnical(f *render.Frame, a petriArea) {
 	for _, energy := range [...]struct {
 		label, unit string
 		current     *float64
+		known       bool
 	}{
-		{"GPU power", " W", s.PowerW},
-		{"GPU energy", " Wh", s.GPUEnergyWh},
-		{"System energy", " Wh", s.SystemEnergyWh},
+		{"GPU power", " W", s.PowerW, t.known[gpuGroup]&(1<<3) != 0},
+		{"GPU energy", " Wh", s.GPUEnergyWh, t.known[gpuGroup]&(1<<10) != 0},
+		{"System energy", " Wh", s.SystemEnergyWh, t.known[otherGroup]&(1<<6) != 0},
 	} {
-		if energy.current != nil {
+		if energy.current != nil || energy.known {
 			overviewLines(f, a, row, render.White, energy.label+" "+value(energy.current, energy.unit))
 			row++
 		}

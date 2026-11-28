@@ -21,6 +21,9 @@ func TestAdaptiveTechnicalExamples(t *testing.T) {
 			events := make(chan Event)
 			go ReadSource(ctx, filepath.Join("..", "..", "examples", "technical-"+name+"-synthetic.jsonl"), events)
 			for e := range events {
+				if e.Lifecycle != nil {
+					continue
+				}
 				if e.Err != nil || e.Technical == nil || e.Technical.Status != "SYNTHETIC" {
 					t.Fatalf("invalid synthetic record: %+v", e)
 				}
@@ -87,9 +90,9 @@ func TestReadSource(t *testing.T) {
 		errors     bool
 		count      int
 	}{
-		{"ok.json", `{"a":1}`, false, 1},
-		{"ok.jsonl", "{\"a\":1}\n{\"x\":null}\n", false, 2},
-		{"bad.jsonl", "{\"a\":1}\n{bad}\n", true, 1},
+		{"ok.json", `{"a":1}`, false, 0},
+		{"ok.jsonl", "{\"a\":1}\n{\"x\":null}\n", false, 0},
+		{"bad.jsonl", "{\"a\":1}\n{bad}\n", true, 0},
 		{"bad.json", "[]", true, 0},
 	} {
 		path := filepath.Join(t.TempDir(), tc.name)
@@ -103,7 +106,7 @@ func TestReadSource(t *testing.T) {
 			if e.Data {
 				count++
 			}
-			if e.Err != nil {
+			if e.Err != nil || e.Warning != nil {
 				failed = true
 			}
 		}
@@ -133,7 +136,10 @@ func TestScopeSource(t *testing.T) {
 	go ReadSource(ctx, filepath.Join("..", "..", "examples", "asciiloscope-synthetic.jsonl"), events)
 	train, val := 0, 0
 	for e := range events {
-		if e.Err != nil {
+		if e.Lifecycle != nil {
+			continue
+		}
+		if e.Err != nil || e.Warning != nil {
 			t.Fatal(e.Err)
 		}
 		s := e.Scope
@@ -172,7 +178,10 @@ func TestPetriSource(t *testing.T) {
 	go ReadSource(ctx, filepath.Join("..", "..", "examples", "petri-synthetic.jsonl"), events)
 	count := 0
 	for e := range events {
-		if e.Err != nil {
+		if e.Lifecycle != nil {
+			continue
+		}
+		if e.Err != nil || e.Warning != nil {
 			t.Fatal(e.Err)
 		}
 		if e.Petri == nil || !e.Petri.Synthetic || len(e.Petri.Activations) == 0 ||
@@ -203,7 +212,10 @@ func TestOverviewMixedDemo(t *testing.T) {
 	var passport, petri, loss, validation, energy, text bool
 	ui := pretrain.UI{Tab: 4}
 	for e := range events {
-		if e.Err != nil {
+		if e.Lifecycle != nil {
+			continue
+		}
+		if e.Err != nil || e.Warning != nil {
 			t.Fatal(e.Err)
 		}
 		passport = passport || (e.Overview != nil && e.Overview.Synthetic)
@@ -214,15 +226,15 @@ func TestOverviewMixedDemo(t *testing.T) {
 		text = text || (e.TextWall != nil && e.TextWall.Kind == "fixed")
 		switch {
 		case e.Overview != nil:
-			ui.ObserveOverview(*e.Overview)
+			ui.ObserveOverviewPacket(*e.Overview, e.Packet)
 		case e.Petri != nil:
-			ui.ObservePetri(*e.Petri)
+			ui.ObservePetriPacket(*e.Petri, e.Packet, e.Historical)
 		case e.Scope != nil:
-			ui.ObserveScope(*e.Scope)
+			ui.ObserveScopePacket(*e.Scope, e.Packet)
 		case e.Technical != nil:
-			ui.Observe(*e.Technical)
+			ui.ObserveTechnicalPacket(*e.Technical, e.Packet)
 		case e.TextWall != nil:
-			ui.ObserveTextWall(*e.TextWall)
+			ui.ObserveTextWallPacket(*e.TextWall, e.Packet)
 		}
 	}
 	if !(passport && petri && loss && validation && energy && text) {

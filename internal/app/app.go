@@ -21,6 +21,8 @@ type Event struct {
 	TextWall   *pretrain.TextWallSample
 	Petri      *pretrain.PetriSample
 	Overview   *pretrain.OverviewPassport
+	Packet     *pretrain.Packet
+	Lifecycle  *pretrain.RunState
 }
 
 type Input struct {
@@ -110,27 +112,26 @@ func Run(ctx context.Context, in Input, ui *pretrain.UI) error {
 				in.Warn(e.Warning)
 			}
 			if e.Technical != nil {
-				ui.Observe(*e.Technical)
+				ui.ObserveTechnicalPacket(*e.Technical, e.Packet)
 				dirty = ui.Tab == 2 || ui.Tab == 4
 			}
 			if e.Scope != nil {
-				ui.ObserveScope(*e.Scope)
+				ui.ObserveScopePacket(*e.Scope, e.Packet)
 				dirty = ui.Tab == 1 || ui.Tab == 4
 			}
 			if e.TextWall != nil {
-				dirty = ui.ObserveTextWall(*e.TextWall) && (ui.Tab == 3 || ui.Tab == 4)
+				dirty = ui.ObserveTextWallPacket(*e.TextWall, e.Packet) && (ui.Tab == 3 || ui.Tab == 4)
 			}
 			if e.Petri != nil {
-				if e.Historical {
-					ui.RestorePetri(*e.Petri)
-				} else {
-					ui.ObservePetri(*e.Petri)
-				}
-				dirty = ui.Tab == 0 || ui.Tab == 4
+				dirty = ui.ObservePetriPacket(*e.Petri, e.Packet, e.Historical) && (ui.Tab == 0 || ui.Tab == 4)
 			}
 			if e.Overview != nil {
-				ui.ObserveOverview(*e.Overview)
+				ui.ObserveOverviewPacket(*e.Overview, e.Packet)
 				dirty = ui.Tab == 4
+			}
+			if e.Lifecycle != nil {
+				ui.Run = *e.Lifecycle
+				dirty = true
 			}
 			dirty = e.Restored || (dirty && !e.Historical)
 		case <-animC:

@@ -6,8 +6,7 @@ import (
 	"strings"
 )
 
-// TechnicalSample is a provisional JSONL display record, not a telemetry contract.
-// Missing values remain unknown. Units are part of the field names.
+// TechnicalSample is a hardware packet. Packet carries field presence for v1.
 type TechnicalSample struct {
 	GPUComputePct       *float64            `json:"gpu_compute_pct"`
 	MemoryControllerPct *float64            `json:"memory_controller_pct"`
@@ -80,7 +79,12 @@ type fanState struct {
 type TechnicalState struct {
 	Seen                    bool
 	Latest                  TechnicalSample
-	History                 [7][]float64
+	History                 [7][]timedPoint
+	packetTimes             [48]int64
+	pairTimes               [3]int64
+	fanTimes, tempTimes     [maxTechnicalSensors][6]int64
+	fanClear, tempClear     int64
+	legacyTime              int64
 	stats                   [3]resourceStats
 	known                   [2]uint32
 	fans                    []fanState
@@ -241,17 +245,6 @@ func (u *UI) Observe(s TechnicalSample) {
 	if len(s.CPUCoresPct) != 0 {
 		t.known[1] |= logicalCoresKnown
 	}
-	for i, v := range []*float64{s.GPUComputePct, s.CPUPercent, s.PowerW} {
-		t.stats[i].observe(v)
-	}
-	for i, v := range []*float64{s.GPUComputePct, s.MemoryControllerPct, s.CoreClockMHz, s.MemoryClockMHz, s.PowerW, s.CPUPercent, s.RAMUsedGB} {
-		if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
-			continue
-		}
-		if len(t.History[i]) == 24 {
-			copy(t.History[i], t.History[i][1:])
-			t.History[i] = t.History[i][:23]
-		}
-		t.History[i] = append(t.History[i], *v)
-	}
+	t.legacyTime++
+	t.observeMeasurements(s, nil, t.legacyTime)
 }

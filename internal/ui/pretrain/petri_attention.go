@@ -2,7 +2,6 @@ package pretrain
 
 import (
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/Koshling/kli-petri/internal/render"
@@ -38,7 +37,7 @@ func (a PetriAttention) validate() error {
 			return fmt.Errorf("petri attention weights must match the number of key positions")
 		}
 		for _, value := range row {
-			if math.IsNaN(value) || value < 0 || value > 1 {
+			if finite(value) && (value < 0 || value > 1) {
 				return fmt.Errorf("petri attention weights must be in [0,1]")
 			}
 		}
@@ -103,6 +102,9 @@ func (u *UI) drawPetriSignal(f *render.Frame, a petriArea, sample *PetriSample) 
 		q, k := m.QueryPositions, m.KeyPositions
 		label := fmt.Sprintf("H%d B%d  %dx%d", *m.Head, *m.BatchIndex, len(q), len(k))
 		tokens := fmt.Sprintf("  Q%d..%d K%d..%d", q[0], q[len(q)-1], k[0], k[len(k)-1])
+		if _, _, special := matrixPeak(m.Weights); special {
+			label += " ? nonfinite"
+		}
 		if len(label)+len(tokens) <= a.w-4 {
 			label += tokens
 		}

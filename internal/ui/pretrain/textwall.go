@@ -2,7 +2,6 @@ package pretrain
 
 import (
 	"fmt"
-	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -10,7 +9,7 @@ import (
 	"github.com/Koshling/kli-petri/internal/render"
 )
 
-// TextWallSample is a provisional record from an external generation source.
+// TextWallSample is an atomic result from an external generation source.
 type TextWallSample struct {
 	Step         *int64              `json:"step"`
 	Kind         string              `json:"kind"`
@@ -40,10 +39,10 @@ func (s TextWallSample) Validate() error {
 		return fmt.Errorf("text_wall variable record requires a prompt")
 	}
 	if g := s.Generation; g != nil {
-		if t := g.Temperature; t != nil && (math.IsNaN(*t) || math.IsInf(*t, 0) || *t < 0) {
-			return fmt.Errorf("text_wall generation temperature must be finite and nonnegative")
+		if t := g.Temperature; t != nil && finite(*t) && *t < 0 {
+			return fmt.Errorf("text_wall generation temperature must be nonnegative when finite")
 		}
-		if p := g.TopP; p != nil && (math.IsNaN(*p) || *p < 0 || *p > 1) {
+		if p := g.TopP; p != nil && finite(*p) && (*p < 0 || *p > 1) {
 			return fmt.Errorf("text_wall generation top_p must be in [0,1]")
 		}
 		if k := g.TopK; k != nil && *k < 0 {
@@ -53,10 +52,28 @@ func (s TextWallSample) Validate() error {
 	return nil
 }
 
+// FixedPrompt checks the session invariant shared by the v1 reader and Text Wall.
+func (s TextWallSample) FixedPrompt(previous string) (string, error) {
+	if s.Kind != "fixed" {
+		return previous, nil
+	}
+	prompt := wallText(s.Prompt, 2048)
+	if previous == "" {
+		if strings.TrimSpace(prompt) == "" {
+			return previous, fmt.Errorf("first fixed generation requires a prompt")
+		}
+		return prompt, nil
+	}
+	if prompt != "" && prompt != previous {
+		return previous, fmt.Errorf("fixed generation changed the pinned prompt")
+	}
+	return previous, nil
+}
+
 const wallHistoryLimit = 48
 
 type wallEntry struct {
-	step                 int64
+	step, at             int64
 	prompt, text, source string
 	generation           *GenerationMetadata
 }
@@ -68,7 +85,9 @@ type textWallState struct {
 	synthetic       bool
 }
 
-func (u *UI) ObserveTextWall(s TextWallSample) bool {
+func (u *UI) ObserveTextWall(s TextWallSample) bool { return u.ObserveTextWallPacket(s, nil) }
+
+func (u *UI) ObserveTextWallPacket(s TextWallSample, packet *Packet) bool {
 	if s.Validate() != nil {
 		return false
 	}
@@ -77,23 +96,26 @@ func (u *UI) ObserveTextWall(s TextWallSample) bool {
 	prompt := wallText(s.Prompt, 2048)
 	if s.Kind == "fixed" {
 		history = &w.fixed
-		if w.fixedPrompt == "" {
-			if strings.TrimSpace(prompt) == "" {
-				return false
-			}
-			w.fixedPrompt = prompt
-		} else if prompt != "" && prompt != w.fixedPrompt {
+		fixed, err := s.FixedPrompt(w.fixedPrompt)
+		if err != nil {
 			return false
 		}
+		w.fixedPrompt = fixed
 		prompt = ""
 	}
 	w.synthetic = w.synthetic || s.Synthetic
 	entry := wallEntry{step: *s.Step, prompt: prompt, text: wallText(*s.Continuation, 8192),
 		source: wallText(s.Source, 128), generation: s.Generation}
+	if packet != nil {
+		entry.at = packet.Time
+	}
 	if s.Kind == "fixed" {
 		w.timeline.observe(entry)
 	}
-	at := sort.Search(len(*history), func(i int) bool { return (*history)[i].step > entry.step })
+	at := sort.Search(len(*history), func(i int) bool {
+		p := (*history)[i]
+		return p.step > entry.step || p.step == entry.step && p.at > entry.at
+	})
 	if len(*history) == wallHistoryLimit {
 		if at > 0 {
 			copy((*history)[:at-1], (*history)[1:at])
@@ -119,7 +141,7 @@ func (t *wallTimeline) observe(entry wallEntry) {
 		t.stride = 1
 		t.latest = entry
 	}
-	if entry.step >= t.latest.step {
+	if entry.step > t.latest.step || entry.step == t.latest.step && entry.at >= t.latest.at {
 		t.latest = entry
 	}
 	first := entry.step
@@ -145,7 +167,7 @@ func (t *wallTimeline) observe(entry wallEntry) {
 	at := sort.Search(len(t.checkpoints), func(i int) bool { return t.checkpoints[i].step/t.stride >= bucket })
 	if at == len(t.checkpoints) || t.checkpoints[at].step/t.stride != bucket {
 		t.checkpoints = slices.Insert(t.checkpoints, at, entry)
-	} else if entry.step < t.checkpoints[at].step {
+	} else if saved := t.checkpoints[at]; entry.step < saved.step || entry.step == saved.step && entry.at < saved.at {
 		t.checkpoints[at] = entry
 	}
 }
